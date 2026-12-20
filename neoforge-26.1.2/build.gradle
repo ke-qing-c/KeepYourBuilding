@@ -1,0 +1,66 @@
+plugins {
+    id 'java-library'
+    id 'net.neoforged.moddev'
+}
+
+base {
+    archivesName = "${mod_id}-neoforge-${mc_2612_version}"
+}
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_25
+    targetCompatibility = JavaVersion.VERSION_25
+}
+
+sourceSets {
+    main {
+        java.srcDir rootProject.file('shared-26.1.2/src/main/java')
+        resources.srcDir rootProject.file('shared-26.1.2/src/main/resources')
+    }
+}
+
+neoForge {
+    version = neoforge_2612_version
+
+    mods {
+        "${mod_id}" {
+            sourceSet sourceSets.main
+        }
+    }
+}
+
+dependencies {
+    implementation project(':core')
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 25
+}
+
+processResources {
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    inputs.property 'version', project.version
+    inputs.property 'mod_id', mod_id
+    inputs.property 'mod_name', mod_name
+    inputs.property 'mod_description', mod_description
+    inputs.property 'minecraft_version', mc_2612_version
+    inputs.property 'neoforge_version', neoforge_2612_version
+
+    filesMatching('META-INF/neoforge.mods.toml') {
+        expand(
+            version: project.version,
+            mod_id: mod_id,
+            mod_name: mod_name,
+            mod_description: mod_description,
+            minecraft_version: mc_2612_version,
+            neoforge_version: neoforge_2612_version
+        )
+    }
+}
+
+jar {
+    dependsOn ':core:classes'
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    from(project(':core').sourceSets.main.output)
+}

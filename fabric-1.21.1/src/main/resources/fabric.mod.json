@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "id": "${mod_id}",
+  "version": "${version}",
+  "name": "${mod_name}",
+  "description": "${mod_description}",
+  "authors": [
+    "KeepYourBuilding"
+  ],
+  "license": "MIT",
+  "icon": "assets/keepyourbuilding/icon.png",
+  "environment": "*",
+  "entrypoints": {
+    "main": [
+      "com.keepyourbuilding.fabric.KeepYourBuildingFabric"
+    ],
+    "client": [
+      "com.keepyourbuilding.fabric.KeepYourBuildingFabricClient"
+    ]
+  },
+  "mixins": [
+    "keepyourbuilding.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=${fabric_loader_version}",
+    "minecraft": "~${minecraft_version}",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}

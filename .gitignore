@@ -1,0 +1,24 @@
+# Gradle build outputs & caches
+.gradle/
+build/
+**/build/
+**/.gradle/
+out/
+dist/
+
+# Minecraft dev run directories
+run/
+**/run/
+
+# IDEs & OS files
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.settings/
+.classpath
+.project
+.DS_Store
+Thumbs.db
+*.log

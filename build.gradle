@@ -1,0 +1,46 @@
+plugins {
+    id 'net.fabricmc.fabric-loom' version "${fabric_loom_version}" apply false
+    id 'net.fabricmc.fabric-loom-remap' version "${fabric_loom_version}" apply false
+    id 'net.neoforged.moddev' version "${moddev_gradle_version}" apply false
+}
+
+allprojects {
+    group = rootProject.property('maven_group')
+    version = rootProject.property('mod_version')
+
+    repositories {
+        mavenCentral()
+        maven {
+            name = 'Fabric'
+            url = 'https://maven.fabricmc.net/'
+        }
+        maven {
+            name = 'NeoForged'
+            url = 'https://maven.neoforged.net/releases/'
+        }
+    }
+}
+
+tasks.register('buildAllMods') {
+    group = 'build'
+    description = 'Runs core tests and builds all 4 target mod JARs into dist/'
+    dependsOn(
+        ':core:test',
+        ':fabric-1.21.1:build',
+        ':neoforge-1.21.1:build',
+        ':fabric-26.1.2:build',
+        ':neoforge-26.1.2:build'
+    )
+    doLast {
+        def distDir = file("${rootDir}/dist")
+        distDir.mkdirs()
+        delete fileTree(distDir) { include '*.jar' }
+        copy {
+            from(file("${rootDir}/fabric-1.21.1/build/libs")) { include "keepyourbuilding-fabric-1.21.1-${version}.jar" }
+            from(file("${rootDir}/neoforge-1.21.1/build/libs")) { include "keepyourbuilding-neoforge-1.21.1-${version}.jar" }
+            from(file("${rootDir}/fabric-26.1.2/build/libs")) { include "keepyourbuilding-fabric-26.1.2-${version}.jar" }
+            from(file("${rootDir}/neoforge-26.1.2/build/libs")) { include "keepyourbuilding-neoforge-26.1.2-${version}.jar" }
+            into distDir
+        }
+    }
+}

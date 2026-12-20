@@ -1,0 +1,59 @@
+plugins {
+    id 'net.fabricmc.fabric-loom'
+}
+
+base {
+    archivesName = "${mod_id}-fabric-${mc_2612_version}"
+}
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_25
+    targetCompatibility = JavaVersion.VERSION_25
+}
+
+sourceSets {
+    main {
+        java.srcDir rootProject.file('shared-26.1.2/src/main/java')
+        resources.srcDir rootProject.file('shared-26.1.2/src/main/resources')
+    }
+}
+
+dependencies {
+    minecraft "com.mojang:minecraft:${mc_2612_version}"
+    implementation "net.fabricmc:fabric-loader:${fabric_loader_version}"
+    implementation "net.fabricmc.fabric-api:fabric-api:${fabric_api_2612_version}"
+
+    implementation project(':core')
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 25
+}
+
+processResources {
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    inputs.property 'version', project.version
+    inputs.property 'mod_id', mod_id
+    inputs.property 'mod_name', mod_name
+    inputs.property 'mod_description', mod_description
+    inputs.property 'minecraft_version', mc_2612_version
+    inputs.property 'fabric_loader_version', fabric_loader_version
+
+    filesMatching('fabric.mod.json') {
+        expand(
+            version: project.version,
+            mod_id: mod_id,
+            mod_name: mod_name,
+            mod_description: mod_description,
+            minecraft_version: mc_2612_version,
+            fabric_loader_version: fabric_loader_version
+        )
+    }
+}
+
+jar {
+    dependsOn ':core:classes'
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    from(project(':core').sourceSets.main.output)
+}

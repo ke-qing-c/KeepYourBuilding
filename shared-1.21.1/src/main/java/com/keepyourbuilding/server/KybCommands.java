@@ -1,0 +1,239 @@
+package com.keepyourbuilding.server;
+
+import com.keepyourbuilding.KybCommon;
+import com.keepyourbuilding.core.storage.SchematicMetadata;
+import com.keepyourbuilding.core.storage.SchematicRepository;
+import com.keepyourbuilding.network.KybPayloads;
+import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.arguments.BoolArgumentType;
+import com.mojang.brigadier.arguments.StringArgumentType;
+import net.minecraft.ChatFormatting;
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.Commands;
+import net.minecraft.commands.arguments.EntityArgument;
+import net.minecraft.network.chat.Component;
+import net.minecraft.server.level.ServerPlayer;
+
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.List;
+import java.util.Optional;
+
+public final class KybCommands {
+    private static final DateTimeFormatter TIME_FMT =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.systemDefault());
+
+    private KybCommands() {
+    }
+
+    public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
+        dispatcher.register(Commands.literal("kyb")
+                .then(Commands.literal("admin")
+                        .requires(src -> src.hasPermission(2))
+                        .then(Commands.literal("list")
+                                .executes(ctx -> listSchematics(ctx.getSource(), null))
+                                .then(Commands.argument("creator", StringArgumentType.word())
+                                        .executes(ctx -> listSchematics(ctx.getSource(), StringArgumentType.getString(ctx, "creator")))))
+                        .then(Commands.literal("info")
+                                .then(Commands.argument("id", StringArgumentType.word())
+                                        .executes(ctx -> infoSchematic(ctx.getSource(), StringArgumentType.getString(ctx, "id")))))
+                        .then(Commands.literal("reset")
+                                .then(Commands.argument("id", StringArgumentType.word())
+                                        .executes(ctx -> resetSchematic(ctx.getSource(), StringArgumentType.getString(ctx, "id"), false))
+                                        .then(Commands.literal("active")
+                                                .executes(ctx -> resetSchematic(ctx.getSource(), StringArgumentType.getString(ctx, "id"), false)))
+                                        .then(Commands.literal("original")
+                                                .executes(ctx -> resetSchematic(ctx.getSource(), StringArgumentType.getString(ctx, "id"), true)))))
+                        .then(Commands.literal("reissue")
+                                .then(Commands.argument("id", StringArgumentType.word())
+                                        .then(Commands.argument("target", EntityArgument.player())
+                                                .executes(ctx -> reissueKey(
+                                                        ctx.getSource(),
+                                                        StringArgumentType.getString(ctx, "id"),
+                                                        EntityArgument.getPlayer(ctx, "target"))))))
+                        .then(Commands.literal("undo")
+                                .then(Commands.argument("id", StringArgumentType.word())
+                                        .executes(ctx -> forceUndo(ctx.getSource(), StringArgumentType.getString(ctx, "id")))))
+                        .then(Commands.literal("config")
+                                .then(Commands.literal("allowSaving")
+                                        .then(Commands.argument("enabled", BoolArgumentType.bool())
+                                                .executes(ctx -> setConfigFlag(ctx.getSource(), "allowSaving", BoolArgumentType.getBool(ctx, "enabled")))))
+                                .then(Commands.literal("allowPlacing")
+                                        .then(Commands.argument("enabled", BoolArgumentType.bool())
+                                                .executes(ctx -> setConfigFlag(ctx.getSource(), "allowPlacing", BoolArgumentType.getBool(ctx, "enabled"))))))
+                        .then(Commands.literal("reload")
+                                .executes(ctx -> reloadConfig(ctx.getSource())))
+                )
+        );
+    }
+
+    private static int listSchematics(CommandSourceStack source, String creatorFilter) {
+        KybServerManager mgr = KybServerManager.get();
+        if (mgr == null) return 0;
+        try {
+            List<SchematicMetadata> all = mgr.repository().listAllMetadata();
+            List<SchematicMetadata> filtered = creatorFilter == null
+                    ? all
+                    : all.stream().filter(m -> m.creatorName != null && m.creatorName.equalsIgnoreCase(creatorFilter)).toList();
+
+            source.sendSuccess(() -> Component.literal("=== KeepYourBuilding Archives (" + filtered.size() + ") ===")
+                    .withStyle(ChatFormatting.AQUA), false);
+            for (SchematicMetadata m : filtered) {
+                String shortId = m.id.length() > 8 ? m.id.substring(0, 8) : m.id;
+                ChatFormatting stateColor = switch (m.state) {
+                    case UNUSED -> ChatFormatting.GREEN;
+                    case USED -> ChatFormatting.GOLD;
+                    default -> ChatFormatting.YELLOW;
+                };
+                String line = String.format("[%s] %s | by %s | %dx%dx%d | %s%s",
+                        shortId, m.name, m.creatorName, m.sizeX, m.sizeY, m.sizeZ,
+                        m.state.name(), m.hasActiveRevision ? " (Rev)" : "");
+                source.sendSuccess(() -> Component.literal(line).withStyle(stateColor), false);
+            }
+            return filtered.size();
+        } catch (Exception e) {
+            source.sendFailure(Component.literal("Error listing schematics: " + e.getMessage()));
+            return 0;
+        }
+    }
+
+    private static int infoSchematic(CommandSourceStack source, String idPrefix) {
+        KybServerManager mgr = KybServerManager.get();
+        if (mgr == null) return 0;
+        Optional<String> fullId = mgr.repository().resolvePrefixId(idPrefix);
+        if (fullId.isEmpty()) {
+            source.sendFailure(Component.literal("Schematic ID not found or ambiguous: " + idPrefix));
+            return 0;
+        }
+        try {
+            SchematicMetadata m = mgr.repository().getMetadata(fullId.get()).orElseThrow();
+            source.sendSuccess(() -> Component.literal("=== Schematic Info: " + m.name + " ===").withStyle(ChatFormatting.AQUA), false);
+            source.sendSuccess(() -> Component.literal("ID: " + m.id), false);
+            source.sendSuccess(() -> Component.literal("Creator: " + m.creatorName + " (" + m.creatorUuid + ")"), false);
+            source.sendSuccess(() -> Component.literal("Saved: " + TIME_FMT.format(Instant.ofEpochMilli(m.createdAt)) + " | MC " + m.mcVersion + " (DV " + m.dataVersion + ")"), false);
+            source.sendSuccess(() -> Component.literal("Size: " + m.sizeX + "x" + m.sizeY + "x" + m.sizeZ + " | Blocks: " + m.nonAirBlockCount + " | BE: " + m.blockEntityCount + " | Entities: " + m.entityCount), false);
+            source.sendSuccess(() -> Component.literal("State: " + m.state + " | Uses: " + m.useCount + " | Undos: " + m.undoCount + " | ActiveRevision: " + m.hasActiveRevision), false);
+            if (m.hasNonVanillaBlocks) {
+                source.sendSuccess(() -> Component.literal("Non-Vanilla Blocks: " + m.nonVanillaBlockCount + " " + m.nonVanillaBlockSamples).withStyle(ChatFormatting.RED), false);
+            }
+            if (m.lastPlacedAt > 0) {
+                source.sendSuccess(() -> Component.literal("Last Placed: by " + m.lastPlacedByName + " at " + m.lastPlacedDimension
+                        + " (" + m.lastPlacedX + "," + m.lastPlacedY + "," + m.lastPlacedZ + ")"
+                        + (m.undoDeadline > 0 ? " | Undo until: " + TIME_FMT.format(Instant.ofEpochMilli(m.undoDeadline)) : "")), false);
+            }
+            return 1;
+        } catch (Exception e) {
+            source.sendFailure(Component.literal("Failed to read info: " + e.getMessage()));
+            return 0;
+        }
+    }
+
+    private static int resetSchematic(CommandSourceStack source, String idPrefix, boolean revertToOriginal) {
+        KybServerManager mgr = KybServerManager.get();
+        if (mgr == null) return 0;
+        Optional<String> fullId = mgr.repository().resolvePrefixId(idPrefix);
+        if (fullId.isEmpty()) {
+            source.sendFailure(Component.literal("Schematic ID not found or ambiguous: " + idPrefix));
+            return 0;
+        }
+        try {
+            Optional<SchematicMetadata> updated = mgr.repository().adminReset(fullId.get(), revertToOriginal, source.getTextName());
+            if (updated.isEmpty()) {
+                source.sendFailure(Component.literal("Schematic not found."));
+                return 0;
+            }
+            source.sendSuccess(() -> Component.literal("Reset schematic '" + updated.get().name + "' to UNUSED (revertToOriginal=" + revertToOriginal + ").")
+                    .withStyle(ChatFormatting.GREEN), true);
+            return 1;
+        } catch (Exception e) {
+            source.sendFailure(Component.literal("Reset failed: " + e.getMessage()));
+            return 0;
+        }
+    }
+
+    private static int reissueKey(CommandSourceStack source, String idPrefix, ServerPlayer target) {
+        KybServerManager mgr = KybServerManager.get();
+        if (mgr == null) return 0;
+        Optional<String> fullId = mgr.repository().resolvePrefixId(idPrefix);
+        if (fullId.isEmpty()) {
+            source.sendFailure(Component.literal("Schematic ID not found or ambiguous: " + idPrefix));
+            return 0;
+        }
+        try {
+            Optional<SchematicRepository.SaveResult> reissued = mgr.repository().adminReissueCredential(fullId.get(), source.getTextName());
+            if (reissued.isEmpty()) {
+                source.sendFailure(Component.literal("Schematic not found."));
+                return 0;
+            }
+            SchematicRepository.SaveResult res = reissued.get();
+            KybCommon.platform().sendToPlayer(target, new KybPayloads.S2CCredentialIssuedPayload(
+                    res.metadata().id,
+                    res.metadata().name,
+                    res.encodedEnvelope(),
+                    res.metadata().hasNonVanillaBlocks,
+                    res.metadata().nonVanillaBlockCount
+            ));
+            source.sendSuccess(() -> Component.literal("Reissued credential for '" + res.metadata().name
+                    + "' (old key invalidated) and delivered to " + target.getGameProfile().getName() + ".")
+                    .withStyle(ChatFormatting.GREEN), true);
+            return 1;
+        } catch (Exception e) {
+            source.sendFailure(Component.literal("Reissue failed: " + e.getMessage()));
+            return 0;
+        }
+    }
+
+    private static int forceUndo(CommandSourceStack source, String idPrefix) {
+        KybServerManager mgr = KybServerManager.get();
+        if (mgr == null) return 0;
+        Optional<String> fullId = mgr.repository().resolvePrefixId(idPrefix);
+        if (fullId.isEmpty()) {
+            source.sendFailure(Component.literal("Schematic ID not found or ambiguous: " + idPrefix));
+            return 0;
+        }
+        ServerPlayer player = source.getPlayer();
+        boolean ok = mgr.adminForceUndo(fullId.get(), player, source.getTextName());
+        if (ok) {
+            source.sendSuccess(() -> Component.literal("Started forced Undo + live state recapture for " + fullId.get())
+                    .withStyle(ChatFormatting.GREEN), true);
+            return 1;
+        } else {
+            source.sendFailure(Component.literal("Cannot undo schematic (not in USED state or snapshot missing)."));
+            return 0;
+        }
+    }
+
+    private static int setConfigFlag(CommandSourceStack source, String flag, boolean enabled) {
+        KybServerManager mgr = KybServerManager.get();
+        if (mgr == null) return 0;
+        if ("allowSaving".equals(flag)) {
+            mgr.config().allowSaving = enabled;
+        } else if ("allowPlacing".equals(flag)) {
+            mgr.config().allowPlacing = enabled;
+        }
+        try {
+            mgr.saveConfig();
+            source.sendSuccess(() -> Component.literal("Updated KeepYourBuilding " + flag + " = " + enabled)
+                    .withStyle(ChatFormatting.GREEN), true);
+            return 1;
+        } catch (Exception e) {
+            source.sendFailure(Component.literal("Failed to save config: " + e.getMessage()));
+            return 0;
+        }
+    }
+
+    private static int reloadConfig(CommandSourceStack source) {
+        KybServerManager mgr = KybServerManager.get();
+        if (mgr == null) return 0;
+        try {
+            mgr.reloadConfig();
+            source.sendSuccess(() -> Component.literal("Reloaded KeepYourBuilding server config & archive index ("
+                    + mgr.repository().storageRoot() + ")").withStyle(ChatFormatting.GREEN), true);
+            return 1;
+        } catch (Exception e) {
+            source.sendFailure(Component.literal("Reload failed: " + e.getMessage()));
+            return 0;
+        }
+    }
+}
