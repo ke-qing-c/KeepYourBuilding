@@ -67,7 +67,8 @@ public final class KybWorldRenderer {
         }
 
         poseStack.popPose();
-        bufferSource.endBatch();
+        bufferSource.endBatch(RenderTypes.LINES);
+        bufferSource.endBatch(RenderTypes.translucentMovingBlock());
     }
 
     private static void renderSelection(PoseStack poseStack, MultiBufferSource bufferSource) {

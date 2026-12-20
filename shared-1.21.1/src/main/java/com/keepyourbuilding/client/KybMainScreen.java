@@ -185,10 +185,10 @@ public class KybMainScreen extends Screen {
 
         // Scrollable list on left half
         int listX = panelX + 10;
-        int listY = panelY + 74;
+        int listY = panelY + 72;
         int listW = (panelW - 26) / 2;
-        int rowH = 24;
-        int visibleRows = 7;
+        int rowH = 22;
+        int visibleRows = Math.max(3, (panelH - 96) / rowH);
 
         int maxScroll = Math.max(0, creds.size() - visibleRows);
         scrollOffset = Math.max(0, Math.min(scrollOffset, maxScroll));
@@ -206,14 +206,14 @@ public class KybMainScreen extends Screen {
             Button rowBtn = Button.builder(Component.literal(label), b -> {
                 selectedSchematicId = c.schematicId;
                 rebuildLayout();
-            }).bounds(listX, listY + i * rowH, listW, 21).build();
+            }).bounds(listX, listY + i * rowH, listW, 19).build();
             rowBtn.active = !isSel;
             addRenderableWidget(rowBtn);
         }
 
         // Scroll arrows if needed
         if (creds.size() > visibleRows) {
-            int scrollY = listY + visibleRows * rowH + 2;
+            int scrollY = Math.min(panelY + panelH - 20, listY + visibleRows * rowH + 1);
             Button up = Button.builder(Component.literal("▲"), b -> {
                 scrollOffset = Math.max(0, scrollOffset - 1);
                 rebuildLayout();
@@ -241,8 +241,10 @@ public class KybMainScreen extends Screen {
         boolean isUnused = st != null && "UNUSED".equals(st.statusCode());
         boolean isUndoable = st != null && st.undoable();
 
-        // Copy / Export key button + Delete local
-        int ay = panelY + 122;
+        boolean compact = panelH < 265;
+        int stepH = compact ? 18 : 20;
+        int btnH = compact ? 16 : 18;
+        int ay = panelY + (compact ? 114 : 122);
         addRenderableWidget(Button.builder(Component.translatable("gui.keepyourbuilding.btn.export"), b -> {
             if (minecraft != null) {
                 minecraft.keyboardHandler.setClipboard(selected.envelope());
@@ -254,7 +256,7 @@ public class KybMainScreen extends Screen {
                     );
                 }
             }
-        }).bounds(rx, ay, rw / 2 - 2, 18).build());
+        }).bounds(rx, ay, rw / 2 - 2, btnH).build());
 
         addRenderableWidget(Button.builder(Component.translatable("gui.keepyourbuilding.btn.delete_local"), b -> {
             try {
@@ -268,41 +270,39 @@ public class KybMainScreen extends Screen {
                 rebuildLayout();
             } catch (IOException ignored) {
             }
-        }).bounds(rx + rw / 2 + 2, ay, rw / 2 - 2, 18).build());
+        }).bounds(rx + rw / 2 + 2, ay, rw / 2 - 2, btnH).build());
 
-        // Preview / Clear Preview button
-        ay += 22;
+        ay += stepH;
         KybClientState.ActivePreview preview = KybClientState.activePreview();
         boolean previewMatches = preview != null && preview.schematicId.equals(selected.credential().schematicId);
         if (!previewMatches) {
             Button loadPrev = Button.builder(Component.translatable("gui.keepyourbuilding.btn.load_preview"), b -> {
                 KybClientNetwork.requestPreview(selected.credential());
-            }).bounds(rx, ay, rw, 20).build();
+            }).bounds(rx, ay, rw, btnH + 2).build();
             loadPrev.active = st != null && !"INVALID".equals(st.statusCode()) && !"NOT_FOUND".equals(st.statusCode());
             addRenderableWidget(loadPrev);
         } else {
             addRenderableWidget(Button.builder(Component.translatable("gui.keepyourbuilding.btn.clear_preview"), b -> {
                 KybClientState.clearPreview();
                 rebuildLayout();
-            }).bounds(rx, ay, rw, 18).build());
+            }).bounds(rx, ay, rw, btnH).build());
 
-            // Transform controls
-            ay += 21;
+            ay += stepH;
             addRenderableWidget(Button.builder(
                     Component.translatable("gui.keepyourbuilding.btn.rotate", preview.rotation.degrees()),
                     b -> {
                         KybClientState.rotateActivePreview();
                         rebuildLayout();
-                    }).bounds(rx, ay, rw / 2 - 2, 18).build());
+                    }).bounds(rx, ay, rw / 2 - 2, btnH).build());
 
             addRenderableWidget(Button.builder(
                     Component.translatable("gui.keepyourbuilding.btn.mirror", KybWorldRenderer.mirrorDisplayName(preview.mirror)),
                     b -> {
                         KybClientState.mirrorActivePreview();
                         rebuildLayout();
-                    }).bounds(rx + rw / 2 + 2, ay, rw / 2 - 2, 18).build());
+                    }).bounds(rx + rw / 2 + 2, ay, rw / 2 - 2, btnH).build());
 
-            ay += 21;
+            ay += stepH;
             addRenderableWidget(Button.builder(
                     Component.translatable(preview.ignoreAir
                             ? "gui.keepyourbuilding.btn.ignore_air_on"
@@ -310,28 +310,26 @@ public class KybMainScreen extends Screen {
                     b -> {
                         preview.ignoreAir = !preview.ignoreAir;
                         rebuildLayout();
-                    }).bounds(rx, ay, rw / 2 - 2, 18).build());
+                    }).bounds(rx, ay, rw / 2 - 2, btnH).build());
 
             addRenderableWidget(Button.builder(Component.translatable("gui.keepyourbuilding.btn.move_here"), b -> {
                 if (minecraft != null && minecraft.player != null) {
                     preview.origin = minecraft.player.blockPosition();
                     rebuildLayout();
                 }
-            }).bounds(rx + rw / 2 + 2, ay, rw / 2 - 2, 18).build());
+            }).bounds(rx + rw / 2 + 2, ay, rw / 2 - 2, btnH).build());
 
-            // Nudge X/Y/Z buttons (-1 / +1)
-            ay += 21;
+            ay += stepH;
             int nudgeW = (rw - 10) / 6;
-            addRenderableWidget(Button.builder(Component.literal("-X"), b -> nudgePreview(-1, 0, 0)).bounds(rx, ay, nudgeW, 16).build());
-            addRenderableWidget(Button.builder(Component.literal("+X"), b -> nudgePreview(1, 0, 0)).bounds(rx + (nudgeW + 2), ay, nudgeW, 16).build());
-            addRenderableWidget(Button.builder(Component.literal("-Y"), b -> nudgePreview(0, -1, 0)).bounds(rx + (nudgeW + 2) * 2, ay, nudgeW, 16).build());
-            addRenderableWidget(Button.builder(Component.literal("+Y"), b -> nudgePreview(0, 1, 0)).bounds(rx + (nudgeW + 2) * 3, ay, nudgeW, 16).build());
-            addRenderableWidget(Button.builder(Component.literal("-Z"), b -> nudgePreview(0, 0, -1)).bounds(rx + (nudgeW + 2) * 4, ay, nudgeW, 16).build());
-            addRenderableWidget(Button.builder(Component.literal("+Z"), b -> nudgePreview(0, 0, 1)).bounds(rx + (nudgeW + 2) * 5, ay, nudgeW, 16).build());
+            addRenderableWidget(Button.builder(Component.literal("-X"), b -> nudgePreview(-1, 0, 0)).bounds(rx, ay, nudgeW, 15).build());
+            addRenderableWidget(Button.builder(Component.literal("+X"), b -> nudgePreview(1, 0, 0)).bounds(rx + (nudgeW + 2), ay, nudgeW, 15).build());
+            addRenderableWidget(Button.builder(Component.literal("-Y"), b -> nudgePreview(0, -1, 0)).bounds(rx + (nudgeW + 2) * 2, ay, nudgeW, 15).build());
+            addRenderableWidget(Button.builder(Component.literal("+Y"), b -> nudgePreview(0, 1, 0)).bounds(rx + (nudgeW + 2) * 3, ay, nudgeW, 15).build());
+            addRenderableWidget(Button.builder(Component.literal("-Z"), b -> nudgePreview(0, 0, -1)).bounds(rx + (nudgeW + 2) * 4, ay, nudgeW, 15).build());
+            addRenderableWidget(Button.builder(Component.literal("+Z"), b -> nudgePreview(0, 0, 1)).bounds(rx + (nudgeW + 2) * 5, ay, nudgeW, 15).build());
         }
 
-        // Primary Place OR Undo Action Button at bottom of right panel
-        int bottomY = panelY + panelH - 28;
+        int bottomY = panelY + panelH - 24;
         if (isUndoable) {
             String rem = KybClientState.formatRemainingTime(st.undoDeadlineMillis());
             addRenderableWidget(Button.builder(
@@ -339,12 +337,12 @@ public class KybMainScreen extends Screen {
                     b -> {
                         modalMode = ModalMode.CONFIRM_UNDO;
                         rebuildLayout();
-                    }).bounds(rx, bottomY, rw, 20).build());
+                    }).bounds(rx, bottomY, rw, 18).build());
         } else {
             Button placeBtn = Button.builder(Component.translatable("gui.keepyourbuilding.btn.place"), b -> {
                 modalMode = ModalMode.CONFIRM_PLACE;
                 rebuildLayout();
-            }).bounds(rx, bottomY, rw, 20).build();
+            }).bounds(rx, bottomY, rw, 18).build();
             placeBtn.active = KybClientState.serverAllowPlacing() && isUnused && previewMatches;
             addRenderableWidget(placeBtn);
         }
@@ -428,18 +426,31 @@ public class KybMainScreen extends Screen {
     }
 
     @Override
+    public void renderBackground(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
+        super.renderBackground(graphics, mouseX, mouseY, partialTick);
+        if (modalMode != ModalMode.NONE) {
+            int mw = Math.min(360, this.width - 40);
+            int mh = 150;
+            int mx = (this.width - mw) / 2;
+            int my = (this.height - mh) / 2;
+            graphics.fill(mx, my, mx + mw, my + mh, 0xEE0F172A);
+            graphics.renderOutline(mx, my, mw, mh, 0xFFFACC15);
+        } else {
+            graphics.fill(panelX, panelY, panelX + panelW, panelY + panelH, 0xDD111827);
+            graphics.renderOutline(panelX, panelY, panelW, panelH, 0xFF38BDF8);
+        }
+    }
+
+    @Override
     public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
-        this.renderBackground(graphics, mouseX, mouseY, partialTick);
+        // super.render invokes renderBackground() once and renders all widgets cleanly on top of the panel backdrop
+        super.render(graphics, mouseX, mouseY, partialTick);
 
         if (modalMode != ModalMode.NONE) {
             renderModalOverlay(graphics);
-            super.render(graphics, mouseX, mouseY, partialTick);
             return;
         }
 
-        // Main panel backdrop
-        graphics.fill(panelX, panelY, panelX + panelW, panelY + panelH, 0xDD111827);
-        graphics.renderOutline(panelX, panelY, panelW, panelH, 0xFF38BDF8);
         graphics.drawCenteredString(this.font, this.title, panelX + panelW / 2, panelY + 8, 0xFFFACC15);
 
         if (activeTab == 0) {
@@ -447,8 +458,6 @@ public class KybMainScreen extends Screen {
         } else {
             renderCredentialsTabContent(graphics);
         }
-
-        super.render(graphics, mouseX, mouseY, partialTick);
     }
 
     private void renderSaveTabContent(GuiGraphics graphics) {
@@ -557,8 +566,6 @@ public class KybMainScreen extends Screen {
         int mh = 150;
         int mx = (this.width - mw) / 2;
         int my = (this.height - mh) / 2;
-        graphics.fill(mx, my, mx + mw, my + mh, 0xEE0F172A);
-        graphics.renderOutline(mx, my, mw, mh, 0xFFFACC15);
 
         if (modalMode == ModalMode.IMPORT_KEY) {
             graphics.drawCenteredString(this.font, Component.translatable("gui.keepyourbuilding.import.title"), mx + mw / 2, my + 12, 0xFFFACC15);
