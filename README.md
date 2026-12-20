@@ -1,5 +1,8 @@
 # KeepYourBuilding
 
+> [!NOTE]
+> **声明**：本模组为纯Vibe Coding产物，不保证代码质量（（（
+
 跨存档 / 跨周目 Minecraft 服务端建筑迁移模组，支持 **Fabric + NeoForge** 双加载器及 **Minecraft 1.21.1 + 26.1.2**（支持将 1.21.1 保存的建筑通过 Minecraft 原生 `DataFixerUpper` 无缝迁移至 26.1.2）。
 
 ## 核心特性
