@@ -14,7 +14,9 @@ import com.keepyourbuilding.core.model.RotationStep;
 import com.keepyourbuilding.core.model.SchematicData;
 import com.keepyourbuilding.core.model.SchematicTransform;
 import com.keepyourbuilding.core.model.UndoSnapshotData;
+import com.keepyourbuilding.core.model.VoxelOpList;
 import com.keepyourbuilding.core.net.ChunkedTransfer;
+import com.keepyourbuilding.core.net.PreviewCache;
 import com.keepyourbuilding.core.storage.SchematicMetadata;
 import com.keepyourbuilding.core.storage.SchematicRepository;
 import com.keepyourbuilding.core.storage.SchematicState;
@@ -254,5 +256,31 @@ class CoreModuleTest {
         }
         assertTrue(done.isPresent());
         assertArrayEquals(payload, done.get());
+    }
+
+    @Test
+    void voxelOpListAndPreviewCacheBehavior() {
+        VoxelOpList ops = new VoxelOpList(4);
+        for (int i = 0; i < 500; i++) {
+            ops.add(i % 128, i % 256, (i * 3) % 128, i);
+        }
+        assertEquals(500, ops.size());
+        assertEquals(499 % 128, ops.x(499));
+        assertEquals(499 % 256, ops.y(499));
+        assertEquals((499 * 3) % 128, ops.z(499));
+        assertEquals(499, ops.paletteIndex(499));
+
+        PreviewCache cache = new PreviewCache(2, 128 * 1024);
+        byte[] a = new byte[1024];
+        byte[] b = new byte[1024];
+        byte[] c = new byte[1024];
+        cache.put("id1:false:0", a);
+        cache.put("id2:false:0", b);
+        assertSame(a, cache.get("id1:false:0")); // touches id1, making id2 LRU
+        cache.put("id3:false:0", c);
+        assertNull(cache.get("id2:false:0"));
+        assertSame(a, cache.get("id1:false:0"));
+        cache.invalidateByPrefix("id1");
+        assertNull(cache.get("id1:false:0"));
     }
 }

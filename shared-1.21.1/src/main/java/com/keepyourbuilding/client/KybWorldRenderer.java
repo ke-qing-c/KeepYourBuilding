@@ -12,6 +12,7 @@ import net.minecraft.client.renderer.LevelRenderer;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.block.BlockRenderDispatcher;
+import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
@@ -24,21 +25,30 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.List;
 
 /**
- * Renders 3D selection bounding boxes, Pos 1 / Pos 2 markers, translucent 3D ghost-block hologram previews,
- * and a concise HUD status bar.
+ * Optimized 1.21.1 renderer with 16x16x16 per-section frustum + render-distance culling,
+ * single pushPose per section with delta translation, and reused per-frame scratch objects.
  */
 public final class KybWorldRenderer {
     private static final RandomSource RENDER_RANDOM = RandomSource.create(42L);
+    private static final BlockPos.MutableBlockPos REUSED_LOCAL_POS = new BlockPos.MutableBlockPos();
+    private static final PreviewBlockGetter REUSED_WORLD = new PreviewBlockGetter();
+    private static final GhostVertexConsumer REUSED_GHOST_CONSUMER = new GhostVertexConsumer();
 
     private KybWorldRenderer() {
     }
 
-    public static void renderWorld(PoseStack poseStack, MultiBufferSource.BufferSource bufferSource, Camera camera) {
+    public static void renderWorld(
+            PoseStack poseStack,
+            MultiBufferSource.BufferSource bufferSource,
+            Camera camera,
+            Frustum frustum
+    ) {
         Minecraft mc = Minecraft.getInstance();
         ClientLevel level = mc.level;
         if (level == null) return;
@@ -47,15 +57,13 @@ public final class KybWorldRenderer {
         poseStack.pushPose();
         poseStack.translate(-camPos.x, -camPos.y, -camPos.z);
 
-        // 1. Render Selection Box & Corner Markers
         if (KybClientState.config().renderSelectionBox) {
             renderSelection(poseStack, bufferSource);
         }
 
-        // 2. Render 3D Translucent Ghost-Block Hologram Preview
         KybClientState.ActivePreview preview = KybClientState.activePreview();
         if (preview != null) {
-            renderPreview(poseStack, bufferSource, level, preview);
+            renderPreview(poseStack, bufferSource, mc, level, preview, camPos, frustum);
         }
 
         poseStack.popPose();
@@ -88,62 +96,88 @@ public final class KybWorldRenderer {
             int maxY = Math.max(p1.getY(), p2.getY()) + 1;
             int maxZ = Math.max(p1.getZ(), p2.getZ()) + 1;
             boolean ok = KybClientState.isSelectionWithinLimits();
-            float r = ok ? 0.25f : 1.0f;
-            float g = ok ? 0.95f : 0.20f;
-            float b = ok ? 0.85f : 0.20f;
-            LevelRenderer.renderLineBox(poseStack, lines, minX, minY, minZ, maxX, maxY, maxZ, r, g, b, 0.95f);
+            LevelRenderer.renderLineBox(poseStack, lines, minX, minY, minZ, maxX, maxY, maxZ,
+                    ok ? 0.25f : 1.0f, ok ? 0.95f : 0.20f, ok ? 0.85f : 0.20f, 0.95f);
         }
     }
 
     private static void renderPreview(
             PoseStack poseStack,
             MultiBufferSource.BufferSource bufferSource,
+            Minecraft mc,
             ClientLevel level,
-            KybClientState.ActivePreview preview
+            KybClientState.ActivePreview preview,
+            Vec3 camPos,
+            Frustum frustum
     ) {
         preview.ensureBuilt(KybClientState.config().maxPreviewRenderBlocks);
         BlockPos origin = preview.origin;
+        int ox = origin.getX(), oy = origin.getY(), oz = origin.getZ();
 
-        // Outline box around preview
         if (KybClientState.config().renderPreviewOutline) {
             KybPayloads.SchematicStatusView st = KybClientState.statusFor(preview.schematicId);
             boolean unused = st == null || "UNUSED".equals(st.statusCode());
             VertexConsumer lines = bufferSource.getBuffer(RenderType.lines());
             LevelRenderer.renderLineBox(poseStack, lines,
-                    origin.getX(), origin.getY(), origin.getZ(),
-                    origin.getX() + preview.outSizeX(),
-                    origin.getY() + preview.outSizeY(),
-                    origin.getZ() + preview.outSizeZ(),
-                    unused ? 0.20f : 1.0f,
-                    unused ? 1.0f : 0.70f,
-                    unused ? 0.45f : 0.15f,
-                    0.95f);
-            // Origin corner highlight
+                    ox, oy, oz,
+                    ox + preview.outSizeX(), oy + preview.outSizeY(), oz + preview.outSizeZ(),
+                    unused ? 0.20f : 1.0f, unused ? 1.0f : 0.70f, unused ? 0.45f : 0.15f, 0.95f);
             LevelRenderer.renderLineBox(poseStack, lines,
-                    origin.getX() - 0.01, origin.getY() - 0.01, origin.getZ() - 0.01,
-                    origin.getX() + 1.01, origin.getY() + 1.01, origin.getZ() + 1.01,
+                    ox - 0.01, oy - 0.01, oz - 0.01,
+                    ox + 1.01, oy + 1.01, oz + 1.01,
                     1.0f, 1.0f, 0.25f, 1.0f);
         }
 
-        // Translucent 3D Ghost Blocks
-        BlockRenderDispatcher dispatcher = Minecraft.getInstance().getBlockRenderer();
+        double maxDist = (mc.options.getEffectiveRenderDistance() * 16.0) + 24.0;
+        double maxDistSq = maxDist * maxDist;
+
+        BlockRenderDispatcher dispatcher = mc.getBlockRenderer();
         VertexConsumer baseTranslucent = bufferSource.getBuffer(RenderType.translucent());
         int alphaByte = Math.max(32, Math.min(240, Math.round(KybClientState.config().hologramAlpha * 255.0f)));
-        GhostVertexConsumer ghostConsumer = new GhostVertexConsumer(baseTranslucent, alphaByte);
-        PreviewBlockGetter virtualWorld = new PreviewBlockGetter(level, preview);
+        REUSED_GHOST_CONSUMER.reset(baseTranslucent, alphaByte);
+        REUSED_WORLD.reset(level, preview);
 
-        List<KybClientState.RenderableBlock> blocks = preview.visibleSurfaceBlocks();
-        BlockPos.MutableBlockPos localPos = new BlockPos.MutableBlockPos();
-        for (int i = 0; i < blocks.size(); i++) {
-            KybClientState.RenderableBlock rb = blocks.get(i);
+        List<KybClientState.PreviewSection> sections = preview.sections();
+        for (int s = 0; s < sections.size(); s++) {
+            KybClientState.PreviewSection sec = sections.get(s);
+            double wMinX = ox + sec.minX, wMinY = oy + sec.minY, wMinZ = oz + sec.minZ;
+            double wMaxX = ox + sec.maxX, wMaxY = oy + sec.maxY, wMaxZ = oz + sec.maxZ;
+
+            // Cheap squared-distance check from camera to section center
+            double cx = (wMinX + wMaxX) * 0.5 - camPos.x;
+            double cy = (wMinY + wMaxY) * 0.5 - camPos.y;
+            double cz = (wMinZ + wMaxZ) * 0.5 - camPos.z;
+            if (cx * cx + cy * cy + cz * cz > maxDistSq) {
+                continue;
+            }
+            if (frustum != null && !frustum.isVisible(new AABB(wMinX, wMinY, wMinZ, wMaxX, wMaxY, wMaxZ))) {
+                continue;
+            }
+
+            // Single pushPose per 16x16x16 section + relative delta translation (avoids per-block matrix copies!)
             poseStack.pushPose();
-            poseStack.translate(origin.getX() + rb.x(), origin.getY() + rb.y(), origin.getZ() + rb.z());
-            localPos.set(rb.x(), rb.y(), rb.z());
-            RENDER_RANDOM.setSeed(rb.state().getSeed(localPos));
-            try {
-                dispatcher.renderBatched(rb.state(), localPos, virtualWorld, poseStack, ghostConsumer, true, RENDER_RANDOM);
-            } catch (Exception ignored) {
-                // Skip unusual custom-rendered modded blocks without crashing hologram
+            int curX = 0, curY = 0, curZ = 0;
+            poseStack.translate(ox, oy, oz);
+
+            int[] coords = sec.packedCoords;
+            BlockState[] states = sec.states;
+            for (int i = 0; i < coords.length; i++) {
+                int p = coords[i];
+                int bx = KybClientState.PreviewSection.unpackX(p);
+                int by = KybClientState.PreviewSection.unpackY(p);
+                int bz = KybClientState.PreviewSection.unpackZ(p);
+                poseStack.translate(bx - curX, by - curY, bz - curZ);
+                curX = bx;
+                curY = by;
+                curZ = bz;
+
+                BlockState state = states[i];
+                REUSED_LOCAL_POS.set(bx, by, bz);
+                RENDER_RANDOM.setSeed(state.getSeed(REUSED_LOCAL_POS));
+                try {
+                    dispatcher.renderBatched(state, REUSED_LOCAL_POS, REUSED_WORLD, poseStack, REUSED_GHOST_CONSUMER, true, RENDER_RANDOM);
+                } catch (Exception ignored) {
+                }
             }
             poseStack.popPose();
         }
@@ -208,13 +242,12 @@ public final class KybWorldRenderer {
         };
     }
 
-    // ==================== VIRTUAL PREVIEW WORLD & GHOST VERTEX CONSUMER ====================
-
     private static final class PreviewBlockGetter implements BlockAndTintGetter {
-        private final ClientLevel realLevel;
-        private final KybClientState.ActivePreview preview;
+        private ClientLevel realLevel;
+        private KybClientState.ActivePreview preview;
+        private final BlockPos.MutableBlockPos tintPos = new BlockPos.MutableBlockPos();
 
-        PreviewBlockGetter(ClientLevel realLevel, KybClientState.ActivePreview preview) {
+        void reset(ClientLevel realLevel, KybClientState.ActivePreview preview) {
             this.realLevel = realLevel;
             this.preview = preview;
         }
@@ -231,7 +264,9 @@ public final class KybWorldRenderer {
 
         @Override
         public int getBlockTint(BlockPos pos, ColorResolver resolver) {
-            return realLevel.getBlockTint(preview.origin.offset(pos), resolver);
+            BlockPos o = preview.origin;
+            tintPos.set(o.getX() + pos.getX(), o.getY() + pos.getY(), o.getZ() + pos.getZ());
+            return realLevel.getBlockTint(tintPos, resolver);
         }
 
         @Override
@@ -266,12 +301,14 @@ public final class KybWorldRenderer {
     }
 
     private static final class GhostVertexConsumer implements VertexConsumer {
-        private final VertexConsumer delegate;
-        private final int alpha;
+        private VertexConsumer delegate;
+        private int alpha;
+        private int alphaShift;
 
-        GhostVertexConsumer(VertexConsumer delegate, int alpha) {
+        void reset(VertexConsumer delegate, int alpha) {
             this.delegate = delegate;
             this.alpha = alpha;
+            this.alphaShift = alpha << 24;
         }
 
         @Override
@@ -282,9 +319,9 @@ public final class KybWorldRenderer {
 
         @Override
         public VertexConsumer setColor(int r, int g, int b, int a) {
-            int nr = Math.min(255, (int) (r * 0.85f + 22));
-            int ng = Math.min(255, (int) (g * 0.94f + 16));
-            int nb = Math.min(255, (int) (b * 1.00f + 24));
+            int nr = Math.min(255, ((r * 217) >> 8) + 22);
+            int ng = Math.min(255, ((g * 240) >> 8) + 16);
+            int nb = Math.min(255, b + 24);
             delegate.setColor(nr, ng, nb, alpha);
             return this;
         }
@@ -325,10 +362,10 @@ public final class KybWorldRenderer {
             int r = (color >> 16) & 0xFF;
             int g = (color >> 8) & 0xFF;
             int b = color & 0xFF;
-            int nr = Math.min(255, (int) (r * 0.85f + 22));
-            int ng = Math.min(255, (int) (g * 0.94f + 16));
-            int nb = Math.min(255, (int) (b * 1.00f + 24));
-            int tinted = (alpha << 24) | (nr << 16) | (ng << 8) | nb;
+            int nr = Math.min(255, ((r * 217) >> 8) + 22);
+            int ng = Math.min(255, ((g * 240) >> 8) + 16);
+            int nb = Math.min(255, b + 24);
+            int tinted = alphaShift | (nr << 16) | (ng << 8) | nb;
             delegate.addVertex(x, y, z, tinted, u, v, packedOverlay, 0x00F000F0, normalX, normalY, normalZ);
         }
     }

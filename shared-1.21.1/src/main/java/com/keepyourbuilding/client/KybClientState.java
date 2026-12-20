@@ -2,7 +2,6 @@ package com.keepyourbuilding.client;
 
 import com.keepyourbuilding.KybCommon;
 import com.keepyourbuilding.core.config.ClientConfig;
-import com.keepyourbuilding.core.crypto.ClientCredential;
 import com.keepyourbuilding.core.crypto.ClientCredentialStore;
 import com.keepyourbuilding.core.io.SchematicCodec;
 import com.keepyourbuilding.core.model.BlockStateEntry;
@@ -22,12 +21,17 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -38,14 +42,12 @@ public final class KybClientState {
     private static ClientConfig config;
     private static ClientCredentialStore credentialStore;
 
-    // Selection state
     private static BlockPos pos1;
     private static BlockPos pos2;
     private static int cachedNonVanillaCount;
     private static List<String> cachedNonVanillaSamples = List.of();
     private static boolean selectionScanDirty = true;
 
-    // Server limits & live credential status
     private static boolean serverAllowSaving = true;
     private static boolean serverAllowPlacing = true;
     private static int serverMaxSizeX = 128;
@@ -53,11 +55,36 @@ public final class KybClientState {
     private static int serverMaxSizeZ = 128;
     private static final Map<String, KybPayloads.SchematicStatusView> statusById = new ConcurrentHashMap<>();
 
-    // Chunked preview transfer & active hologram state
     private static final ChunkedTransfer.Assembler previewAssembler = new ChunkedTransfer.Assembler();
     private static ActivePreview activePreview;
 
-    public record RenderableBlock(int x, int y, int z, BlockState state) {
+    /**
+     * Compact 16x16x16 spatial bucket for fast per-section frustum & distance culling with zero boxed per-block records.
+     */
+    public static final class PreviewSection {
+        public final int minX, minY, minZ;
+        public final int maxX, maxY, maxZ;
+        public final int[] packedCoords;
+        public final BlockState[] states;
+
+        PreviewSection(int minX, int minY, int minZ, int maxX, int maxY, int maxZ, int[] packedCoords, BlockState[] states) {
+            this.minX = minX;
+            this.minY = minY;
+            this.minZ = minZ;
+            this.maxX = maxX;
+            this.maxY = maxY;
+            this.maxZ = maxZ;
+            this.packedCoords = packedCoords;
+            this.states = states;
+        }
+
+        public static int pack(int x, int y, int z) {
+            return (x & 0x3FF) | ((z & 0x3FF) << 10) | ((y & 0x3FF) << 20);
+        }
+
+        public static int unpackX(int packed) { return packed & 0x3FF; }
+        public static int unpackZ(int packed) { return (packed >>> 10) & 0x3FF; }
+        public static int unpackY(int packed) { return (packed >>> 20) & 0x3FF; }
     }
 
     public static final class ActivePreview {
@@ -73,7 +100,7 @@ public final class KybClientState {
         private int outSizeX;
         private int outSizeY;
         private int outSizeZ;
-        private List<RenderableBlock> visibleSurfaceBlocks = List.of();
+        private List<PreviewSection> sections = List.of();
         private boolean cacheDirty = true;
 
         public ActivePreview(String schematicId, String name, SchematicData data, BlockPos origin) {
@@ -97,60 +124,114 @@ public final class KybClientState {
 
             List<BlockStateEntry> pal = data.palette();
             BlockState[] resolvedPal = new BlockState[pal.size()];
+            boolean[] isOpaquePal = new boolean[pal.size()];
+            boolean[] isAirPal = new boolean[pal.size()];
             for (int i = 0; i < pal.size(); i++) {
-                resolvedPal[i] = WorldSchematicEngine.resolveBlockStateClient(pal.get(i), mirror, rotation);
+                BlockState st = WorldSchematicEngine.resolveBlockStateClient(pal.get(i), mirror, rotation);
+                resolvedPal[i] = st;
+                isAirPal[i] = st.isAir();
+                isOpaquePal[i] = !isAirPal[i] && st.canOcclude();
             }
 
             int vol = outSizeX * outSizeY * outSizeZ;
-            this.transformedGrid = new BlockState[vol];
-            for (int y = 0; y < data.sizeY(); y++) {
-                for (int z = 0; z < data.sizeZ(); z++) {
-                    for (int x = 0; x < data.sizeX(); x++) {
-                        int pIdx = data.blockIndices()[data.indexOf(x, y, z)];
+            BlockState[] grid = new BlockState[vol];
+            byte[] opaqueFlags = new byte[vol];
+            int srcSizeX = data.sizeX(), srcSizeY = data.sizeY(), srcSizeZ = data.sizeZ();
+            int[] srcIndices = data.blockIndices();
+            for (int y = 0; y < srcSizeY; y++) {
+                int srcYBase = y * srcSizeZ;
+                int dstYBase = y * outSizeZ;
+                for (int z = 0; z < srcSizeZ; z++) {
+                    int srcRow = (srcYBase + z) * srcSizeX;
+                    for (int x = 0; x < srcSizeX; x++) {
+                        int pIdx = srcIndices[srcRow + x];
+                        if (isAirPal[pIdx]) continue;
                         SchematicTransform.IntVec3 t = SchematicTransform.transformBlock(
-                                x, y, z, data.sizeX(), data.sizeZ(), mirror, rotation);
-                        int dstIdx = (t.y() * outSizeZ + t.z()) * outSizeX + t.x();
-                        transformedGrid[dstIdx] = resolvedPal[pIdx];
-                    }
-                }
-            }
-
-            // Cull completely enclosed opaque interior blocks to keep hologram FPS smooth
-            List<RenderableBlock> surface = new ArrayList<>();
-            for (int y = 0; y < outSizeY; y++) {
-                for (int z = 0; z < outSizeZ; z++) {
-                    for (int x = 0; x < outSizeX; x++) {
-                        BlockState st = blockAtLocal(x, y, z);
-                        if (st.isAir()) continue;
-                        if (isFullyEnclosedOpaque(x, y, z)) continue;
-                        surface.add(new RenderableBlock(x, y, z, st));
-                        if (surface.size() >= maxRenderBlocks) {
-                            this.visibleSurfaceBlocks = surface;
-                            this.cacheDirty = false;
-                            return;
+                                x, y, z, srcSizeX, srcSizeZ, mirror, rotation);
+                        int dstIdx = (dstYBase + t.z()) * outSizeX + t.x();
+                        grid[dstIdx] = resolvedPal[pIdx];
+                        if (isOpaquePal[pIdx]) {
+                            opaqueFlags[dstIdx] = 1;
                         }
                     }
                 }
             }
-            this.visibleSurfaceBlocks = surface;
-            this.cacheDirty = false;
-        }
+            this.transformedGrid = grid;
 
-        private boolean isFullyEnclosedOpaque(int x, int y, int z) {
-            return isOpaqueAt(x + 1, y, z)
-                    && isOpaqueAt(x - 1, y, z)
-                    && isOpaqueAt(x, y + 1, z)
-                    && isOpaqueAt(x, y - 1, z)
-                    && isOpaqueAt(x, y, z + 1)
-                    && isOpaqueAt(x, y, z - 1);
-        }
+            // Build 16x16x16 spatial sections with interior opaque occlusion culling
+            List<PreviewSection> builtSections = new ArrayList<>();
+            int[] secCoords = new int[4096];
+            BlockState[] secStates = new BlockState[4096];
+            int totalAdded = 0;
 
-        private boolean isOpaqueAt(int x, int y, int z) {
-            if (x < 0 || y < 0 || z < 0 || x >= outSizeX || y >= outSizeY || z >= outSizeZ) {
-                return false;
+            int yStride = outSizeZ * outSizeX;
+            outer:
+            for (int sy0 = 0; sy0 < outSizeY; sy0 += 16) {
+                int sy1 = Math.min(outSizeY, sy0 + 16);
+                for (int sz0 = 0; sz0 < outSizeZ; sz0 += 16) {
+                    int sz1 = Math.min(outSizeZ, sz0 + 16);
+                    for (int sx0 = 0; sx0 < outSizeX; sx0 += 16) {
+                        int sx1 = Math.min(outSizeX, sx0 + 16);
+                        int count = 0;
+                        int minX = sx1, minY = sy1, minZ = sz1;
+                        int maxX = sx0, maxY = sy0, maxZ = sz0;
+
+                        for (int y = sy0; y < sy1; y++) {
+                            int yOff = y * yStride;
+                            boolean yInner = y > 0 && y < outSizeY - 1;
+                            for (int z = sz0; z < sz1; z++) {
+                                int rowOff = yOff + z * outSizeX;
+                                boolean zInner = z > 0 && z < outSizeZ - 1;
+                                for (int x = sx0; x < sx1; x++) {
+                                    int idx = rowOff + x;
+                                    BlockState st = grid[idx];
+                                    if (st == null) continue;
+                                    if (yInner && zInner && x > 0 && x < outSizeX - 1
+                                            && opaqueFlags[idx + 1] != 0
+                                            && opaqueFlags[idx - 1] != 0
+                                            && opaqueFlags[idx + outSizeX] != 0
+                                            && opaqueFlags[idx - outSizeX] != 0
+                                            && opaqueFlags[idx + yStride] != 0
+                                            && opaqueFlags[idx - yStride] != 0) {
+                                        continue;
+                                    }
+                                    secCoords[count] = PreviewSection.pack(x, y, z);
+                                    secStates[count] = st;
+                                    count++;
+                                    if (x < minX) minX = x;
+                                    if (y < minY) minY = y;
+                                    if (z < minZ) minZ = z;
+                                    if (x + 1 > maxX) maxX = x + 1;
+                                    if (y + 1 > maxY) maxY = y + 1;
+                                    if (z + 1 > maxZ) maxZ = z + 1;
+
+                                    totalAdded++;
+                                    if (totalAdded >= maxRenderBlocks) {
+                                        if (count > 0) {
+                                            builtSections.add(new PreviewSection(
+                                                    minX, minY, minZ, maxX, maxY, maxZ,
+                                                    Arrays.copyOf(secCoords, count),
+                                                    Arrays.copyOf(secStates, count)
+                                            ));
+                                        }
+                                        break outer;
+                                    }
+                                }
+                            }
+                        }
+                        if (count > 0) {
+                            builtSections.add(new PreviewSection(
+                                    minX, minY, minZ, maxX, maxY, maxZ,
+                                    Arrays.copyOf(secCoords, count),
+                                    Arrays.copyOf(secStates, count)
+                            ));
+                        }
+                    }
+                }
             }
-            BlockState st = blockAtLocal(x, y, z);
-            return !st.isAir() && st.canOcclude();
+
+            this.sections = builtSections;
+            this.cacheDirty = false;
         }
 
         public BlockState blockAtLocal(int x, int y, int z) {
@@ -164,7 +245,7 @@ public final class KybClientState {
         public int outSizeX() { return outSizeX; }
         public int outSizeY() { return outSizeY; }
         public int outSizeZ() { return outSizeZ; }
-        public List<RenderableBlock> visibleSurfaceBlocks() { return visibleSurfaceBlocks; }
+        public List<PreviewSection> sections() { return sections; }
     }
 
     private KybClientState() {
@@ -204,8 +285,6 @@ public final class KybClientState {
         previewAssembler.clear();
         activePreview = null;
     }
-
-    // ==================== WAND INTERACTIONS ====================
 
     public static void onWandLeftClickBlock(BlockPos pos) {
         pos1 = pos.immutable();
@@ -289,8 +368,6 @@ public final class KybClientState {
         return player.getDirection();
     }
 
-    // ==================== SELECTION & NON-VANILLA SCAN ====================
-
     public static BlockPos pos1() { return pos1; }
     public static BlockPos pos2() { return pos2; }
 
@@ -327,6 +404,9 @@ public final class KybClientState {
                 && selectionSizeZ() <= serverMaxSizeZ;
     }
 
+    /**
+     * Chunk-section direct selection scan with empty-section O(1) skipping and IdentityHashMap block caching.
+     */
     public static void ensureSelectionScanned() {
         if (!selectionScanDirty || !hasCompleteSelection()) {
             return;
@@ -345,20 +425,64 @@ public final class KybClientState {
         int maxY = Math.max(pos1.getY(), pos2.getY());
         int maxZ = Math.max(pos1.getZ(), pos2.getZ());
 
+        IdentityHashMap<Block, Boolean> nonVanillaCache = new IdentityHashMap<>(64);
         Set<String> samples = new LinkedHashSet<>();
         int count = 0;
-        BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
-        for (int y = minY; y <= maxY; y++) {
-            for (int z = minZ; z <= maxZ; z++) {
-                for (int x = minX; x <= maxX; x++) {
-                    cursor.set(x, y, z);
-                    BlockState st = level.getBlockState(cursor);
-                    if (st.isAir()) continue;
-                    ResourceLocation rl = BuiltInRegistries.BLOCK.getKey(st.getBlock());
-                    if (!"minecraft".equals(rl.getNamespace())) {
-                        count++;
-                        if (samples.size() < 5) {
-                            samples.add(rl.toString());
+
+        BlockState lastState = Blocks.AIR.defaultBlockState();
+        boolean lastNonVanilla = false;
+
+        int minCx = minX >> 4, maxCx = maxX >> 4;
+        int minCz = minZ >> 4, maxCz = maxZ >> 4;
+        int startSec = Math.max(level.getMinSection(), minY >> 4);
+        int endSec = Math.min(level.getMaxSection() - 1, maxY >> 4);
+
+        for (int cx = minCx; cx <= maxCx; cx++) {
+            int xStart = Math.max(minX, cx << 4);
+            int xEnd = Math.min(maxX, (cx << 4) + 15);
+            for (int cz = minCz; cz <= maxCz; cz++) {
+                if (!level.hasChunk(cx, cz)) continue;
+                LevelChunk chunk = level.getChunk(cx, cz);
+                int zStart = Math.max(minZ, cz << 4);
+                int zEnd = Math.min(maxZ, (cz << 4) + 15);
+
+                for (int secY = startSec; secY <= endSec; secY++) {
+                    LevelChunkSection section = chunk.getSection(chunk.getSectionIndexFromSectionY(secY));
+                    if (section.hasOnlyAir()) continue;
+                    int yStart = Math.max(minY, secY << 4);
+                    int yEnd = Math.min(maxY, (secY << 4) + 15);
+                    for (int wy = yStart; wy <= yEnd; wy++) {
+                        int ly = wy & 15;
+                        for (int wz = zStart; wz <= zEnd; wz++) {
+                            int lz = wz & 15;
+                            for (int wx = xStart; wx <= xEnd; wx++) {
+                                BlockState st = section.getBlockState(wx & 15, ly, lz);
+                                if (st == lastState) {
+                                    if (lastNonVanilla) count++;
+                                    continue;
+                                }
+                                lastState = st;
+                                if (st.isAir()) {
+                                    lastNonVanilla = false;
+                                    continue;
+                                }
+                                Block blk = st.getBlock();
+                                Boolean cached = nonVanillaCache.get(blk);
+                                if (cached == null) {
+                                    ResourceLocation rl = BuiltInRegistries.BLOCK.getKey(blk);
+                                    boolean nv = !"minecraft".equals(rl.getNamespace());
+                                    nonVanillaCache.put(blk, nv);
+                                    if (nv && samples.size() < 5) {
+                                        samples.add(rl.toString());
+                                    }
+                                    lastNonVanilla = nv;
+                                } else {
+                                    lastNonVanilla = cached;
+                                }
+                                if (lastNonVanilla) {
+                                    count++;
+                                }
+                            }
                         }
                     }
                 }
@@ -377,8 +501,6 @@ public final class KybClientState {
         ensureSelectionScanned();
         return cachedNonVanillaSamples;
     }
-
-    // ==================== SERVER STATUS & PREVIEW ====================
 
     public static void updateServerStatus(KybPayloads.S2CCredentialStatusListPayload payload) {
         serverAllowSaving = payload.allowSaving();
@@ -402,13 +524,8 @@ public final class KybClientState {
         return statusById.get(schematicId);
     }
 
-    public static ActivePreview activePreview() {
-        return activePreview;
-    }
-
-    public static void clearPreview() {
-        activePreview = null;
-    }
+    public static ActivePreview activePreview() { return activePreview; }
+    public static void clearPreview() { activePreview = null; }
 
     public static void rotateActivePreview() {
         if (activePreview != null) {
@@ -469,12 +586,8 @@ public final class KybClientState {
         long days = totalMinutes / (60 * 24);
         long hours = (totalMinutes % (60 * 24)) / 60;
         long mins = totalMinutes % 60;
-        if (days > 0) {
-            return days + "d " + hours + "h";
-        }
-        if (hours > 0) {
-            return hours + "h " + mins + "m";
-        }
+        if (days > 0) return days + "d " + hours + "h";
+        if (hours > 0) return hours + "h " + mins + "m";
         return mins + "m";
     }
 }

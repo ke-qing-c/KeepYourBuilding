@@ -2,6 +2,7 @@ package com.keepyourbuilding.client;
 
 import com.keepyourbuilding.network.KybPayloads;
 import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.blaze3d.vertex.QuadInstance;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
@@ -9,10 +10,12 @@ import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.block.BlockAndTintGetter;
-import net.minecraft.client.renderer.block.BlockStateModelSet;
+import net.minecraft.client.renderer.block.BlockQuadOutput;
 import net.minecraft.client.renderer.block.ModelBlockRenderer;
 import net.minecraft.client.renderer.block.dispatch.BlockStateModel;
+import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.client.renderer.rendertype.RenderTypes;
+import net.minecraft.client.resources.model.geometry.BakedQuad;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.entity.player.Player;
@@ -23,20 +26,30 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.List;
 
 /**
- * Minecraft 26.1.2 world & HUD renderer using modern ModelBlockRenderer / QuadInstance / RenderTypes / GuiGraphicsExtractor.
+ * Optimized MC 26.1.2 renderer with 16x16x16 per-section Frustum & render-distance culling,
+ * pre-resolved BlockStateModels, single pushPose per section with delta translation, and zero per-block lambda allocation.
  */
 public final class KybWorldRenderer {
     private static ModelBlockRenderer cachedModelRenderer;
+    private static final BlockPos.MutableBlockPos REUSED_LOCAL_POS = new BlockPos.MutableBlockPos();
+    private static final PreviewBlockGetter REUSED_WORLD = new PreviewBlockGetter();
+    private static final GhostQuadOutput REUSED_QUAD_OUTPUT = new GhostQuadOutput();
 
     private KybWorldRenderer() {
     }
 
-    public static void renderWorld(PoseStack poseStack, MultiBufferSource.BufferSource bufferSource, Vec3 camPos) {
+    public static void renderWorld(
+            PoseStack poseStack,
+            MultiBufferSource.BufferSource bufferSource,
+            Vec3 camPos,
+            Frustum frustum
+    ) {
         Minecraft mc = Minecraft.getInstance();
         ClientLevel level = mc.level;
         if (level == null || camPos == null) return;
@@ -50,7 +63,7 @@ public final class KybWorldRenderer {
 
         KybClientState.ActivePreview preview = KybClientState.activePreview();
         if (preview != null) {
-            renderPreview(poseStack, bufferSource, mc, level, preview);
+            renderPreview(poseStack, bufferSource, mc, level, preview, camPos, frustum);
         }
 
         poseStack.popPose();
@@ -96,67 +109,83 @@ public final class KybWorldRenderer {
             MultiBufferSource.BufferSource bufferSource,
             Minecraft mc,
             ClientLevel level,
-            KybClientState.ActivePreview preview
+            KybClientState.ActivePreview preview,
+            Vec3 camPos,
+            Frustum frustum
     ) {
-        preview.ensureBuilt(KybClientState.config().maxPreviewRenderBlocks);
+        preview.ensureBuilt(KybClientState.config().maxPreviewRenderBlocks, mc.getModelManager().getBlockStateModelSet());
         BlockPos origin = preview.origin;
+        int ox = origin.getX(), oy = origin.getY(), oz = origin.getZ();
 
         if (KybClientState.config().renderPreviewOutline) {
             KybPayloads.SchematicStatusView st = KybClientState.statusFor(preview.schematicId);
             boolean unused = st == null || "UNUSED".equals(st.statusCode());
             VertexConsumer lines = bufferSource.getBuffer(RenderTypes.LINES);
             drawLineBox(poseStack, lines,
-                    origin.getX(), origin.getY(), origin.getZ(),
-                    origin.getX() + preview.outSizeX(),
-                    origin.getY() + preview.outSizeY(),
-                    origin.getZ() + preview.outSizeZ(),
-                    unused ? 0.20f : 1.0f,
-                    unused ? 1.0f : 0.70f,
-                    unused ? 0.45f : 0.15f,
-                    0.95f);
+                    ox, oy, oz,
+                    ox + preview.outSizeX(), oy + preview.outSizeY(), oz + preview.outSizeZ(),
+                    unused ? 0.20f : 1.0f, unused ? 1.0f : 0.70f, unused ? 0.45f : 0.15f, 0.95f);
             drawLineBox(poseStack, lines,
-                    origin.getX() - 0.01, origin.getY() - 0.01, origin.getZ() - 0.01,
-                    origin.getX() + 1.01, origin.getY() + 1.01, origin.getZ() + 1.01,
+                    ox - 0.01, oy - 0.01, oz - 0.01,
+                    ox + 1.01, oy + 1.01, oz + 1.01,
                     1.0f, 1.0f, 0.25f, 1.0f);
         }
 
         if (cachedModelRenderer == null) {
             cachedModelRenderer = new ModelBlockRenderer(false, false, mc.getBlockColors());
         }
-        BlockStateModelSet modelSet = mc.getModelManager().getBlockStateModelSet();
+        double maxDist = (mc.options.getEffectiveRenderDistance() * 16.0) + 24.0;
+        double maxDistSq = maxDist * maxDist;
+
         VertexConsumer translucentConsumer = bufferSource.getBuffer(RenderTypes.translucentMovingBlock());
         int alphaByte = Math.max(32, Math.min(240, Math.round(KybClientState.config().hologramAlpha * 255.0f)));
-        PreviewBlockGetter virtualWorld = new PreviewBlockGetter(level, preview);
+        REUSED_WORLD.reset(level, preview);
+        REUSED_QUAD_OUTPUT.reset(poseStack, translucentConsumer, alphaByte);
 
-        List<KybClientState.RenderableBlock> blocks = preview.visibleSurfaceBlocks();
-        BlockPos.MutableBlockPos localPos = new BlockPos.MutableBlockPos();
-        for (int i = 0; i < blocks.size(); i++) {
-            KybClientState.RenderableBlock rb = blocks.get(i);
-            BlockStateModel model = modelSet.get(rb.state());
+        List<KybClientState.PreviewSection> sections = preview.sections();
+        for (int s = 0; s < sections.size(); s++) {
+            KybClientState.PreviewSection sec = sections.get(s);
+            double wMinX = ox + sec.minX, wMinY = oy + sec.minY, wMinZ = oz + sec.minZ;
+            double wMaxX = ox + sec.maxX, wMaxY = oy + sec.maxY, wMaxZ = oz + sec.maxZ;
+
+            double cx = (wMinX + wMaxX) * 0.5 - camPos.x;
+            double cy = (wMinY + wMaxY) * 0.5 - camPos.y;
+            double cz = (wMinZ + wMaxZ) * 0.5 - camPos.z;
+            if (cx * cx + cy * cy + cz * cz > maxDistSq) {
+                continue;
+            }
+            if (frustum != null && !frustum.isVisible(new AABB(wMinX, wMinY, wMinZ, wMaxX, wMaxY, wMaxZ))) {
+                continue;
+            }
+
+            // Single pushPose per section + relative delta translate (avoids per-block Matrix4f/3f copies)
             poseStack.pushPose();
-            poseStack.translate(origin.getX() + rb.x(), origin.getY() + rb.y(), origin.getZ() + rb.z());
-            localPos.set(rb.x(), rb.y(), rb.z());
-            long seed = rb.state().getSeed(localPos);
-            try {
-                cachedModelRenderer.tesselateBlock(
-                        (qx, qy, qz, quad, quadInstance) -> {
-                            for (int v = 0; v < 4; v++) {
-                                int c = quadInstance.getColor(v);
-                                int r = (c >> 16) & 0xFF;
-                                int g = (c >> 8) & 0xFF;
-                                int b = c & 0xFF;
-                                int nr = Math.min(255, (int) (r * 0.85f + 22));
-                                int ng = Math.min(255, (int) (g * 0.94f + 16));
-                                int nb = Math.min(255, (int) (b * 1.00f + 24));
-                                quadInstance.setColor(v, (alphaByte << 24) | (nr << 16) | (ng << 8) | nb);
-                            }
-                            quadInstance.setLightCoords(0x00F000F0);
-                            translucentConsumer.putBakedQuad(poseStack.last(), quad, quadInstance);
-                        },
-                        0.0f, 0.0f, 0.0f,
-                        virtualWorld, localPos, rb.state(), model, seed
-                );
-            } catch (Exception ignored) {
+            int curX = 0, curY = 0, curZ = 0;
+            poseStack.translate(ox, oy, oz);
+
+            int[] coords = sec.packedCoords;
+            BlockState[] states = sec.states;
+            BlockStateModel[] models = sec.models;
+            for (int i = 0; i < coords.length; i++) {
+                int p = coords[i];
+                int bx = KybClientState.PreviewSection.unpackX(p);
+                int by = KybClientState.PreviewSection.unpackY(p);
+                int bz = KybClientState.PreviewSection.unpackZ(p);
+                poseStack.translate(bx - curX, by - curY, bz - curZ);
+                curX = bx;
+                curY = by;
+                curZ = bz;
+
+                BlockState state = states[i];
+                REUSED_LOCAL_POS.set(bx, by, bz);
+                try {
+                    cachedModelRenderer.tesselateBlock(
+                            REUSED_QUAD_OUTPUT,
+                            0.0f, 0.0f, 0.0f,
+                            REUSED_WORLD, REUSED_LOCAL_POS, state, models[i], state.getSeed(REUSED_LOCAL_POS)
+                    );
+                } catch (Exception ignored) {
+                }
             }
             poseStack.popPose();
         }
@@ -173,17 +202,16 @@ public final class KybWorldRenderer {
         float x0 = (float) minX, y0 = (float) minY, z0 = (float) minZ;
         float x1 = (float) maxX, y1 = (float) maxY, z1 = (float) maxZ;
 
-        // Bottom rectangle
         line(pose, consumer, x0, y0, z0, x1, y0, z0, r, g, b, a);
         line(pose, consumer, x1, y0, z0, x1, y0, z1, r, g, b, a);
         line(pose, consumer, x1, y0, z1, x0, y0, z1, r, g, b, a);
         line(pose, consumer, x0, y0, z1, x0, y0, z0, r, g, b, a);
-        // Top rectangle
+
         line(pose, consumer, x0, y1, z0, x1, y1, z0, r, g, b, a);
         line(pose, consumer, x1, y1, z0, x1, y1, z1, r, g, b, a);
         line(pose, consumer, x1, y1, z1, x0, y1, z1, r, g, b, a);
         line(pose, consumer, x0, y1, z1, x0, y1, z0, r, g, b, a);
-        // Vertical pillars
+
         line(pose, consumer, x0, y0, z0, x0, y1, z0, r, g, b, a);
         line(pose, consumer, x1, y0, z0, x1, y1, z0, r, g, b, a);
         line(pose, consumer, x1, y0, z1, x1, y1, z1, r, g, b, a);
@@ -264,11 +292,40 @@ public final class KybWorldRenderer {
         };
     }
 
-    private static final class PreviewBlockGetter implements BlockAndTintGetter {
-        private final ClientLevel realLevel;
-        private final KybClientState.ActivePreview preview;
+    private static final class GhostQuadOutput implements BlockQuadOutput {
+        private PoseStack poseStack;
+        private VertexConsumer consumer;
+        private int alphaShift;
 
-        PreviewBlockGetter(ClientLevel realLevel, KybClientState.ActivePreview preview) {
+        void reset(PoseStack poseStack, VertexConsumer consumer, int alpha) {
+            this.poseStack = poseStack;
+            this.consumer = consumer;
+            this.alphaShift = alpha << 24;
+        }
+
+        @Override
+        public void put(float x, float y, float z, BakedQuad quad, QuadInstance quadInstance) {
+            for (int v = 0; v < 4; v++) {
+                int c = quadInstance.getColor(v);
+                int r = (c >> 16) & 0xFF;
+                int g = (c >> 8) & 0xFF;
+                int b = c & 0xFF;
+                int nr = Math.min(255, ((r * 217) >> 8) + 22);
+                int ng = Math.min(255, ((g * 240) >> 8) + 16);
+                int nb = Math.min(255, b + 24);
+                quadInstance.setColor(v, alphaShift | (nr << 16) | (ng << 8) | nb);
+            }
+            quadInstance.setLightCoords(0x00F000F0);
+            consumer.putBakedQuad(poseStack.last(), quad, quadInstance);
+        }
+    }
+
+    private static final class PreviewBlockGetter implements BlockAndTintGetter {
+        private ClientLevel realLevel;
+        private KybClientState.ActivePreview preview;
+        private final BlockPos.MutableBlockPos tintPos = new BlockPos.MutableBlockPos();
+
+        void reset(ClientLevel realLevel, KybClientState.ActivePreview preview) {
             this.realLevel = realLevel;
             this.preview = preview;
         }
@@ -285,7 +342,9 @@ public final class KybWorldRenderer {
 
         @Override
         public int getBlockTint(BlockPos pos, ColorResolver resolver) {
-            return realLevel.getBlockTint(preview.origin.offset(pos), resolver);
+            BlockPos o = preview.origin;
+            tintPos.set(o.getX() + pos.getX(), o.getY() + pos.getY(), o.getZ() + pos.getZ());
+            return realLevel.getBlockTint(tintPos, resolver);
         }
 
         @Override

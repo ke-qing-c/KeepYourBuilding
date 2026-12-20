@@ -77,7 +77,8 @@ public final class KeepYourBuildingNeoForgeClient {
         KybWorldRenderer.renderWorld(
                 event.getPoseStack(),
                 Minecraft.getInstance().renderBuffers().bufferSource(),
-                event.getCamera()
+                event.getCamera(),
+                event.getFrustum()
         );
     }
 

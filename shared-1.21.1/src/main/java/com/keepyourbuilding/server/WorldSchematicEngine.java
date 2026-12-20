@@ -10,6 +10,7 @@ import com.keepyourbuilding.core.model.RotationStep;
 import com.keepyourbuilding.core.model.SchematicData;
 import com.keepyourbuilding.core.model.SchematicTransform;
 import com.keepyourbuilding.core.model.UndoSnapshotData;
+import com.keepyourbuilding.core.model.VoxelOpList;
 import com.mojang.datafixers.DSL;
 import com.mojang.serialization.Dynamic;
 import net.minecraft.SharedConstants;
@@ -29,6 +30,7 @@ import net.minecraft.world.Clearable;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.Mirror;
@@ -36,14 +38,17 @@ import net.minecraft.world.level.block.Rotation;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.phys.AABB;
 
-import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -51,6 +56,11 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 
+/**
+ * High-performance world capture, single-pass placement preparation, DataFixer migration, and undo restoration engine.
+ * Uses direct LevelChunkSection reads, O(1) empty-air section skipping, IdentityHashMap BlockState palette caching,
+ * and direct chunk BlockEntity map traversal to eliminate per-voxel overhead.
+ */
 public final class WorldSchematicEngine {
     public static final int PLACE_FLAGS = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE;
 
@@ -62,6 +72,14 @@ public final class WorldSchematicEngine {
     }
 
     public record CaptureResult(SchematicData data, int skippedBlacklistedBlocks) {
+    }
+
+    public record PreparedPlacement(
+            UndoSnapshotData undoSnapshot,
+            VoxelOpList pass1Solid,
+            VoxelOpList pass2Support,
+            int skippedProtectedOrUnknown
+    ) {
     }
 
     public static int currentDataVersion() {
@@ -87,6 +105,17 @@ public final class WorldSchematicEngine {
         return true;
     }
 
+    public static Set<Block> resolveBlockIdentitySet(Set<String> blockIds) {
+        Set<Block> set = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (String id : blockIds) {
+            ResourceLocation rl = ResourceLocation.tryParse(id);
+            if (rl != null) {
+                BuiltInRegistries.BLOCK.getOptional(rl).ifPresent(set::add);
+            }
+        }
+        return set;
+    }
+
     public static CaptureResult captureRegion(
             ServerLevel level,
             BlockPos pos1,
@@ -106,63 +135,126 @@ public final class WorldSchematicEngine {
         int sizeZ = maxZ - minZ + 1;
         int volume = sizeX * sizeY * sizeZ;
 
-        List<BlockStateEntry> palette = new ArrayList<>();
-        Map<String, Integer> paletteIndex = new LinkedHashMap<>();
+        List<BlockStateEntry> palette = new ArrayList<>(64);
+        Map<String, Integer> canonicalToPalette = new LinkedHashMap<>(64);
+        IdentityHashMap<BlockState, Integer> stateCache = new IdentityHashMap<>(64);
         BlockStateEntry airEntry = BlockStateEntry.air();
         palette.add(airEntry);
-        paletteIndex.put(airEntry.canonicalKey(), 0);
+        canonicalToPalette.put(airEntry.canonicalKey(), 0);
+        stateCache.put(Blocks.AIR.defaultBlockState(), 0);
 
+        Set<Block> blacklistedBlocks = resolveBlockIdentitySet(config.blacklistedBlockSet);
         int[] blockIndices = new int[volume];
         List<BlockEntityRecord> blockEntities = new ArrayList<>();
-        BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
         int skippedBlacklisted = 0;
 
-        for (int y = 0; y < sizeY; y++) {
-            for (int z = 0; z < sizeZ; z++) {
-                for (int x = 0; x < sizeX; x++) {
-                    int idx = (y * sizeZ + z) * sizeX + x;
-                    cursor.set(minX + x, minY + y, minZ + z);
-                    BlockState state = level.getBlockState(cursor);
-                    BlockStateEntry entry = toBlockStateEntry(state);
+        BlockState lastState = Blocks.AIR.defaultBlockState();
+        int lastPaletteIdx = 0;
 
-                    // During Undo recapture under ignoreAir, omit untouched original terrain voxels
-                    if (undoFilterSnapshot != null
-                            && idx < undoFilterSnapshot.volume()
-                            && !undoFilterSnapshot.wasPlacedAt(idx)) {
-                        BlockStateEntry origEntry = undoFilterSnapshot.palette().get(undoFilterSnapshot.originalBlockIndices()[idx]);
-                        if (entry.equals(origEntry)) {
-                            blockIndices[idx] = 0;
-                            continue;
-                        }
-                    }
+        int minCx = minX >> 4;
+        int maxCx = maxX >> 4;
+        int minCz = minZ >> 4;
+        int maxCz = maxZ >> 4;
+        int minSectionY = level.getMinSection();
+        int maxSectionY = level.getMaxSection() - 1;
+        int startSec = Math.max(minSectionY, minY >> 4);
+        int endSec = Math.min(maxSectionY, maxY >> 4);
 
-                    if (config.blacklistedBlockSet.contains(entry.blockId())) {
-                        blockIndices[idx] = 0;
-                        skippedBlacklisted++;
+        for (int cx = minCx; cx <= maxCx; cx++) {
+            int xStart = Math.max(minX, cx << 4);
+            int xEnd = Math.min(maxX, (cx << 4) + 15);
+            for (int cz = minCz; cz <= maxCz; cz++) {
+                int zStart = Math.max(minZ, cz << 4);
+                int zEnd = Math.min(maxZ, (cz << 4) + 15);
+                LevelChunk chunk = level.getChunk(cx, cz);
+
+                for (int secY = startSec; secY <= endSec; secY++) {
+                    LevelChunkSection section = chunk.getSection(chunk.getSectionIndexFromSectionY(secY));
+                    // O(1) skip for entirely empty air sections (blockIndices is already 0 = air!)
+                    if (section.hasOnlyAir()) {
                         continue;
                     }
+                    int yStart = Math.max(minY, secY << 4);
+                    int yEnd = Math.min(maxY, (secY << 4) + 15);
 
-                    int pIdx = paletteIndex.computeIfAbsent(entry.canonicalKey(), k -> {
-                        int next = palette.size();
-                        palette.add(entry);
-                        return next;
-                    });
-                    blockIndices[idx] = pIdx;
+                    for (int wy = yStart; wy <= yEnd; wy++) {
+                        int ly = wy & 15;
+                        int ry = wy - minY;
+                        int yBase = ry * sizeZ;
+                        for (int wz = zStart; wz <= zEnd; wz++) {
+                            int lz = wz & 15;
+                            int rz = wz - minZ;
+                            int rowBase = (yBase + rz) * sizeX;
+                            for (int wx = xStart; wx <= xEnd; wx++) {
+                                BlockState state = section.getBlockState(wx & 15, ly, lz);
+                                int pIdx;
+                                if (state == lastState) {
+                                    pIdx = lastPaletteIdx;
+                                } else {
+                                    Integer cached = stateCache.get(state);
+                                    if (cached != null) {
+                                        pIdx = cached;
+                                    } else if (blacklistedBlocks.contains(state.getBlock())) {
+                                        pIdx = -1;
+                                        stateCache.put(state, -1);
+                                    } else {
+                                        BlockStateEntry entry = toBlockStateEntry(state);
+                                        pIdx = canonicalToPalette.computeIfAbsent(entry.canonicalKey(), k -> {
+                                            int next = palette.size();
+                                            palette.add(entry);
+                                            return next;
+                                        });
+                                        stateCache.put(state, pIdx);
+                                    }
+                                    lastState = state;
+                                    lastPaletteIdx = pIdx;
+                                }
 
-                    BlockEntity be = level.getBlockEntity(cursor);
-                    if (be != null) {
-                        ResourceLocation beKey = BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(be.getType());
-                        if (beKey != null) {
-                            CompoundTag tag = be.saveWithFullMetadata(level.registryAccess());
-                            tag.remove("x");
-                            tag.remove("y");
-                            tag.remove("z");
-                            sanitizeBlockEntityTag(tag, config);
-                            try {
-                                blockEntities.add(new BlockEntityRecord(x, y, z, beKey.toString(), writeCompound(tag)));
-                            } catch (IOException e) {
-                                KybCommon.LOGGER.warn("Failed to serialize BlockEntity at {}", cursor, e);
+                                int rx = wx - minX;
+                                int idx = rowBase + rx;
+                                if (pIdx < 0) {
+                                    skippedBlacklisted++;
+                                    continue; // blockIndices[idx] already 0 (air)
+                                }
+                                if (undoFilterSnapshot != null
+                                        && idx < undoFilterSnapshot.volume()
+                                        && !undoFilterSnapshot.wasPlacedAt(idx)) {
+                                    BlockStateEntry origEntry = undoFilterSnapshot.palette()
+                                            .get(undoFilterSnapshot.originalBlockIndices()[idx]);
+                                    if (palette.get(pIdx).equals(origEntry)) {
+                                        continue; // leave as air
+                                    }
+                                }
+                                blockIndices[idx] = pIdx;
                             }
+                        }
+                    }
+                }
+
+                // Direct traversal of only existing BlockEntities in this chunk (skips millions of empty blocks!)
+                for (Map.Entry<BlockPos, BlockEntity> beEntry : chunk.getBlockEntities().entrySet()) {
+                    BlockPos bp = beEntry.getKey();
+                    int wx = bp.getX(), wy = bp.getY(), wz = bp.getZ();
+                    if (wx < minX || wx > maxX || wy < minY || wy > maxY || wz < minZ || wz > maxZ) {
+                        continue;
+                    }
+                    int rx = wx - minX, ry = wy - minY, rz = wz - minZ;
+                    int idx = (ry * sizeZ + rz) * sizeX + rx;
+                    if (blockIndices[idx] == 0) {
+                        continue; // Skipped due to blacklist or undoFilter
+                    }
+                    BlockEntity be = beEntry.getValue();
+                    ResourceLocation beKey = BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(be.getType());
+                    if (beKey != null) {
+                        CompoundTag tag = be.saveWithFullMetadata(level.registryAccess());
+                        tag.remove("x");
+                        tag.remove("y");
+                        tag.remove("z");
+                        sanitizeBlockEntityTag(tag, config);
+                        try {
+                            blockEntities.add(new BlockEntityRecord(rx, ry, rz, beKey.toString(), writeCompound(tag)));
+                        } catch (IOException e) {
+                            KybCommon.LOGGER.warn("Failed to serialize BlockEntity at {}", bp, e);
                         }
                     }
                 }
@@ -217,59 +309,192 @@ public final class WorldSchematicEngine {
         return new CaptureResult(data, skippedBlacklisted);
     }
 
-    public static UndoSnapshotData captureOriginalTerrainForUndo(
+    /**
+     * Single-pass placement preparation: reads target terrain ONCE via LevelChunkSection to simultaneously
+     * capture the 7-day Undo snapshot, enforce protectedTargetBlocks, populate placedMask, and enqueue ONLY
+     * actually changing voxels into compact primitive {@link VoxelOpList} queues.
+     */
+    public static PreparedPlacement preparePlacementSinglePass(
             ServerLevel level,
             String schematicId,
+            SchematicData data,
+            BlockState[] resolvedPalette,
+            boolean[] isUnknownBlock,
+            boolean[] paletteSupportDependent,
             BlockPos origin,
-            int sizeX,
-            int sizeY,
-            int sizeZ,
+            int outSizeX,
+            int outSizeY,
+            int outSizeZ,
             RotationStep rotation,
             MirrorMode mirror,
             boolean ignoreAir,
-            byte[] placedMask,
+            Set<Block> protectedBlocks,
             long placedAtMillis,
             long undoDeadlineMillis,
             String actorUuid,
             String actorName
     ) {
-        int volume = sizeX * sizeY * sizeZ;
-        List<BlockStateEntry> palette = new ArrayList<>();
-        Map<String, Integer> paletteIndex = new LinkedHashMap<>();
-        BlockStateEntry air = BlockStateEntry.air();
-        palette.add(air);
-        paletteIndex.put(air.canonicalKey(), 0);
+        int outVolume = outSizeX * outSizeY * outSizeZ;
+        byte[] placedMask = new byte[(outVolume + 7) >>> 3];
 
-        int[] originalIndices = new int[volume];
-        List<BlockEntityRecord> originalBEs = new ArrayList<>();
-        BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+        // Pre-map source schematic block palette indices into output space (fast direct array lookup per target voxel)
+        int[] targetPaletteIndices = new int[outVolume];
+        int srcSizeX = data.sizeX();
+        int srcSizeY = data.sizeY();
+        int srcSizeZ = data.sizeZ();
+        int[] srcIndices = data.blockIndices();
+        for (int y = 0; y < srcSizeY; y++) {
+            int srcYBase = y * srcSizeZ;
+            int dstYBase = y * outSizeZ;
+            for (int z = 0; z < srcSizeZ; z++) {
+                int srcRow = (srcYBase + z) * srcSizeX;
+                for (int x = 0; x < srcSizeX; x++) {
+                    int pIdx = srcIndices[srcRow + x];
+                    SchematicTransform.IntVec3 t = SchematicTransform.transformBlock(x, y, z, srcSizeX, srcSizeZ, mirror, rotation);
+                    targetPaletteIndices[(dstYBase + t.z()) * outSizeX + t.x()] = pIdx;
+                }
+            }
+        }
 
-        for (int y = 0; y < sizeY; y++) {
-            for (int z = 0; z < sizeZ; z++) {
-                for (int x = 0; x < sizeX; x++) {
-                    int idx = (y * sizeZ + z) * sizeX + x;
-                    cursor.set(origin.getX() + x, origin.getY() + y, origin.getZ() + z);
-                    BlockState state = level.getBlockState(cursor);
-                    BlockStateEntry entry = toBlockStateEntry(state);
-                    int pIdx = paletteIndex.computeIfAbsent(entry.canonicalKey(), k -> {
-                        int next = palette.size();
-                        palette.add(entry);
-                        return next;
-                    });
-                    originalIndices[idx] = pIdx;
+        List<BlockStateEntry> srcPal = data.palette();
+        boolean[] srcIsAir = new boolean[srcPal.size()];
+        for (int i = 0; i < srcPal.size(); i++) {
+            srcIsAir[i] = srcPal.get(i).isAir();
+        }
 
-                    BlockEntity be = level.getBlockEntity(cursor);
-                    if (be != null) {
-                        ResourceLocation beKey = BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(be.getType());
-                        if (beKey != null) {
-                            CompoundTag tag = be.saveWithFullMetadata(level.registryAccess());
-                            tag.remove("x");
-                            tag.remove("y");
-                            tag.remove("z");
-                            try {
-                                originalBEs.add(new BlockEntityRecord(x, y, z, beKey.toString(), writeCompound(tag)));
-                            } catch (IOException ignored) {
+        // Original terrain snapshot builders
+        List<BlockStateEntry> origPalette = new ArrayList<>(64);
+        Map<String, Integer> origCanonical = new LinkedHashMap<>(64);
+        IdentityHashMap<BlockState, Integer> origStateCache = new IdentityHashMap<>(64);
+        BlockStateEntry airEntry = BlockStateEntry.air();
+        origPalette.add(airEntry);
+        origCanonical.put(airEntry.canonicalKey(), 0);
+        origStateCache.put(Blocks.AIR.defaultBlockState(), 0);
+        int[] origIndices = new int[outVolume];
+        List<BlockEntityRecord> origBEs = new ArrayList<>();
+
+        int estOps = Math.max(256, Math.min(outVolume, data.nonAirBlockCount() + 256));
+        VoxelOpList pass1Solid = new VoxelOpList(estOps);
+        VoxelOpList pass2Support = new VoxelOpList(Math.max(64, estOps / 6));
+
+        int ox = origin.getX(), oy = origin.getY(), oz = origin.getZ();
+        int maxX = ox + outSizeX - 1;
+        int maxY = oy + outSizeY - 1;
+        int maxZ = oz + outSizeZ - 1;
+        int minCx = ox >> 4, maxCx = maxX >> 4;
+        int minCz = oz >> 4, maxCz = maxZ >> 4;
+        int minSectionY = level.getMinSection();
+        int maxSectionY = level.getMaxSection() - 1;
+        int startSec = Math.max(minSectionY, oy >> 4);
+        int endSec = Math.min(maxSectionY, maxY >> 4);
+
+        BlockState lastOrigState = Blocks.AIR.defaultBlockState();
+        int lastOrigIdx = 0;
+        int skippedProtectedOrUnknown = 0;
+
+        for (int cx = minCx; cx <= maxCx; cx++) {
+            int xStart = Math.max(ox, cx << 4);
+            int xEnd = Math.min(maxX, (cx << 4) + 15);
+            for (int cz = minCz; cz <= maxCz; cz++) {
+                int zStart = Math.max(oz, cz << 4);
+                int zEnd = Math.min(maxZ, (cz << 4) + 15);
+                LevelChunk chunk = level.getChunk(cx, cz);
+
+                for (int secY = startSec; secY <= endSec; secY++) {
+                    LevelChunkSection section = chunk.getSection(chunk.getSectionIndexFromSectionY(secY));
+                    boolean sectionAirOnly = section.hasOnlyAir();
+                    int yStart = Math.max(oy, secY << 4);
+                    int yEnd = Math.min(maxY, (secY << 4) + 15);
+
+                    for (int wy = yStart; wy <= yEnd; wy++) {
+                        int ly = wy & 15;
+                        int ry = wy - oy;
+                        int yBase = ry * outSizeZ;
+                        for (int wz = zStart; wz <= zEnd; wz++) {
+                            int lz = wz & 15;
+                            int rz = wz - oz;
+                            int rowBase = (yBase + rz) * outSizeX;
+                            for (int wx = xStart; wx <= xEnd; wx++) {
+                                int rx = wx - ox;
+                                int dstIdx = rowBase + rx;
+                                int pIdx = targetPaletteIndices[dstIdx];
+
+                                BlockState existing;
+                                if (sectionAirOnly) {
+                                    existing = Blocks.AIR.defaultBlockState();
+                                    // origIndices[dstIdx] is already 0 (air)
+                                } else {
+                                    existing = section.getBlockState(wx & 15, ly, lz);
+                                    int oIdx;
+                                    if (existing == lastOrigState) {
+                                        oIdx = lastOrigIdx;
+                                    } else {
+                                        Integer cached = origStateCache.get(existing);
+                                        if (cached != null) {
+                                            oIdx = cached;
+                                        } else {
+                                            BlockStateEntry e = toBlockStateEntry(existing);
+                                            oIdx = origCanonical.computeIfAbsent(e.canonicalKey(), k -> {
+                                                int next = origPalette.size();
+                                                origPalette.add(e);
+                                                return next;
+                                            });
+                                            origStateCache.put(existing, oIdx);
+                                        }
+                                        lastOrigState = existing;
+                                        lastOrigIdx = oIdx;
+                                    }
+                                    origIndices[dstIdx] = oIdx;
+                                }
+
+                                if (ignoreAir && srcIsAir[pIdx]) {
+                                    continue;
+                                }
+                                if (!sectionAirOnly && protectedBlocks.contains(existing.getBlock())) {
+                                    skippedProtectedOrUnknown++;
+                                    continue;
+                                }
+                                if (isUnknownBlock[pIdx]) {
+                                    skippedProtectedOrUnknown++;
+                                    if (ignoreAir) {
+                                        continue;
+                                    }
+                                }
+
+                                UndoSnapshotData.setBit(placedMask, dstIdx);
+
+                                BlockState targetState = resolvedPalette[pIdx];
+                                // No-op skip: identical block without BlockEntity (e.g. Air -> Air) skips setBlock!
+                                if (targetState == existing && !existing.hasBlockEntity()) {
+                                    continue;
+                                }
+                                if (paletteSupportDependent[pIdx]) {
+                                    pass2Support.add(rx, ry, rz, pIdx);
+                                } else {
+                                    pass1Solid.add(rx, ry, rz, pIdx);
+                                }
                             }
+                        }
+                    }
+                }
+
+                // Direct traversal of original terrain BlockEntities in chunk
+                for (Map.Entry<BlockPos, BlockEntity> beEntry : chunk.getBlockEntities().entrySet()) {
+                    BlockPos bp = beEntry.getKey();
+                    int wx = bp.getX(), wy = bp.getY(), wz = bp.getZ();
+                    if (wx < ox || wx > maxX || wy < oy || wy > maxY || wz < oz || wz > maxZ) {
+                        continue;
+                    }
+                    BlockEntity be = beEntry.getValue();
+                    ResourceLocation beKey = BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(be.getType());
+                    if (beKey != null) {
+                        CompoundTag tag = be.saveWithFullMetadata(level.registryAccess());
+                        tag.remove("x");
+                        tag.remove("y");
+                        tag.remove("z");
+                        try {
+                            origBEs.add(new BlockEntityRecord(wx - ox, wy - oy, wz - oz, beKey.toString(), writeCompound(tag)));
+                        } catch (IOException ignored) {
                         }
                     }
                 }
@@ -277,10 +502,7 @@ public final class WorldSchematicEngine {
         }
 
         List<EntityRecord> originalEntities = new ArrayList<>();
-        AABB box = new AABB(
-                origin.getX(), origin.getY(), origin.getZ(),
-                origin.getX() + sizeX, origin.getY() + sizeY, origin.getZ() + sizeZ
-        );
+        AABB box = new AABB(ox, oy, oz, ox + outSizeX, oy + outSizeY, oz + outSizeZ);
         for (Entity entity : level.getEntitiesOfClass(Entity.class, box, e -> !(e instanceof Player) && e.isAlive())) {
             ResourceLocation entKey = BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType());
             if (entKey == null) continue;
@@ -290,36 +512,33 @@ public final class WorldSchematicEngine {
             tag.remove("Pos");
             tag.remove("Motion");
             if (tag.contains("TileX") && tag.contains("TileY") && tag.contains("TileZ")) {
-                tag.putInt("KybRelTileX", tag.getInt("TileX") - origin.getX());
-                tag.putInt("KybRelTileY", tag.getInt("TileY") - origin.getY());
-                tag.putInt("KybRelTileZ", tag.getInt("TileZ") - origin.getZ());
+                tag.putInt("KybRelTileX", tag.getInt("TileX") - ox);
+                tag.putInt("KybRelTileY", tag.getInt("TileY") - oy);
+                tag.putInt("KybRelTileZ", tag.getInt("TileZ") - oz);
                 tag.remove("TileX");
                 tag.remove("TileY");
                 tag.remove("TileZ");
             }
             try {
                 originalEntities.add(new EntityRecord(
-                        entity.getX() - origin.getX(),
-                        entity.getY() - origin.getY(),
-                        entity.getZ() - origin.getZ(),
-                        entKey.toString(),
-                        writeCompound(tag)
+                        entity.getX() - ox, entity.getY() - oy, entity.getZ() - oz,
+                        entKey.toString(), writeCompound(tag)
                 ));
             } catch (IOException ignored) {
             }
         }
 
-        return new UndoSnapshotData(
+        UndoSnapshotData undoSnapshot = new UndoSnapshotData(
                 schematicId, currentDataVersion(), currentMcVersion(),
                 level.dimension().location().toString(),
-                origin.getX(), origin.getY(), origin.getZ(),
-                sizeX, sizeY, sizeZ,
+                ox, oy, oz, outSizeX, outSizeY, outSizeZ,
                 rotation, mirror, ignoreAir,
                 placedAtMillis, undoDeadlineMillis,
                 actorUuid, actorName,
-                palette, originalIndices, placedMask,
-                originalBEs, originalEntities
+                origPalette, origIndices, placedMask,
+                origBEs, originalEntities
         );
+        return new PreparedPlacement(undoSnapshot, pass1Solid, pass2Support, skippedProtectedOrUnknown);
     }
 
     public static BlockStateEntry toBlockStateEntry(BlockState state) {
@@ -386,13 +605,9 @@ public final class WorldSchematicEngine {
                 state = applyProperty(state, prop, e.getValue());
             }
         }
-        state = state.mirror(toMcMirror(mirror)).rotate(toMcRotation(rotation));
-        return state;
+        return state.mirror(toMcMirror(mirror)).rotate(toMcRotation(rotation));
     }
 
-    /**
-     * Client-side resolution without ServerLevel / DataFixer for fast hologram rendering.
-     */
     public static BlockState resolveBlockStateClient(BlockStateEntry entry, MirrorMode mirror, RotationStep rotation) {
         ResourceLocation rl = ResourceLocation.tryParse(entry.blockId());
         if (rl == null) {
@@ -424,7 +639,7 @@ public final class WorldSchematicEngine {
             int savedDataVersion,
             ServerConfig config
     ) {
-        if (record.nbtBytes().length == 0) {
+        if (!record.hasNbt()) {
             return;
         }
         BlockEntity be = level.getBlockEntity(worldPos);
@@ -432,7 +647,7 @@ public final class WorldSchematicEngine {
             return;
         }
         try {
-            CompoundTag tag = readCompound(record.nbtBytes());
+            CompoundTag tag = readCompound(record.nbtInputStream());
             int currentDv = currentDataVersion();
             if (savedDataVersion > 0 && savedDataVersion < currentDv) {
                 tag = upgradeTag(level, References.BLOCK_ENTITY, tag, savedDataVersion, currentDv);
@@ -445,7 +660,8 @@ public final class WorldSchematicEngine {
             tag.putInt("z", worldPos.getZ());
             be.loadWithComponents(tag, level.registryAccess());
             be.setChanged();
-            level.sendBlockUpdated(worldPos, level.getBlockState(worldPos), level.getBlockState(worldPos), Block.UPDATE_CLIENTS);
+            BlockState st = level.getBlockState(worldPos);
+            level.sendBlockUpdated(worldPos, st, st, Block.UPDATE_CLIENTS);
         } catch (Exception e) {
             KybCommon.LOGGER.warn("Failed to restore BlockEntity {} at {}", record.blockEntityId(), worldPos, e);
         }
@@ -470,7 +686,7 @@ public final class WorldSchematicEngine {
             return;
         }
         try {
-            CompoundTag tag = readCompound(record.nbtBytes());
+            CompoundTag tag = readCompound(record.nbtInputStream());
             int currentDv = currentDataVersion();
             if (savedDataVersion > 0 && savedDataVersion < currentDv) {
                 tag = upgradeTag(level, References.ENTITY, tag, savedDataVersion, currentDv);
@@ -528,6 +744,9 @@ public final class WorldSchematicEngine {
     }
 
     public static void clearBlockEntitySafely(ServerLevel level, BlockPos pos) {
+        if (!level.getBlockState(pos).hasBlockEntity()) {
+            return;
+        }
         BlockEntity oldBe = level.getBlockEntity(pos);
         if (oldBe != null) {
             Clearable.tryClear(oldBe);
@@ -549,11 +768,15 @@ public final class WorldSchematicEngine {
         }
     }
 
-    public static boolean isSupportDependent(BlockState state, ServerLevel level, BlockPos pos) {
+    public static boolean isSupportDependentPalette(BlockState state) {
         if (state.isAir()) {
             return false;
         }
-        return !state.isCollisionShapeFullBlock(level, pos);
+        try {
+            return !state.isCollisionShapeFullBlock(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
+        } catch (Exception e) {
+            return true;
+        }
     }
 
     public static Mirror toMcMirror(MirrorMode mirror) {
@@ -638,8 +861,8 @@ public final class WorldSchematicEngine {
         return baos.toByteArray();
     }
 
-    public static CompoundTag readCompound(byte[] bytes) throws IOException {
-        try (DataInputStream dis = new DataInputStream(new ByteArrayInputStream(bytes))) {
+    public static CompoundTag readCompound(java.io.InputStream in) throws IOException {
+        try (DataInputStream dis = new DataInputStream(in)) {
             return NbtIo.read(dis, NbtAccounter.unlimitedHeap());
         }
     }

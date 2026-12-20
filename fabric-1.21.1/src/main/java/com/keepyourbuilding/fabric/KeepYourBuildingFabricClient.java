@@ -67,7 +67,7 @@ public final class KeepYourBuildingFabricClient implements ClientModInitializer 
             MultiBufferSource.BufferSource buf = ctx.consumers() instanceof MultiBufferSource.BufferSource bs
                     ? bs
                     : Minecraft.getInstance().renderBuffers().bufferSource();
-            KybWorldRenderer.renderWorld(poseStack, buf, ctx.camera());
+            KybWorldRenderer.renderWorld(poseStack, buf, ctx.camera(), ctx.frustum());
         });
 
         HudRenderCallback.EVENT.register((guiGraphics, tickCounter) -> KybWorldRenderer.renderHud(guiGraphics));

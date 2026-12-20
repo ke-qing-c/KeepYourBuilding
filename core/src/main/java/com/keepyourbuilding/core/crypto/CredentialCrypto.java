@@ -20,8 +20,7 @@ import java.util.HexFormat;
 
 /**
  * Cryptographic utilities for issuing, encrypting, exporting, importing, and verifying credentials.
- * Uses AES-256-GCM authenticated envelope encryption for portable .kybkey files/strings,
- * SHA-256 constant-time hash verification against server metadata, and HMAC-SHA256 server signatures.
+ * Caches derived keys and ThreadLocal SHA-256 / HMAC-SHA256 primitives for low-overhead verification.
  */
 public final class CredentialCrypto {
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -30,6 +29,24 @@ public final class CredentialCrypto {
     private static final int GCM_TAG_BITS = 128;
     private static final byte[] ENVELOPE_KEY_MATERIAL =
             "KeepYourBuilding::CredentialEnvelope::AES256GCM::v1".getBytes(StandardCharsets.UTF_8);
+
+    private static final SecretKeySpec CACHED_ENVELOPE_KEY = createEnvelopeKey();
+
+    private static final ThreadLocal<MessageDigest> SHA256_TL = ThreadLocal.withInitial(() -> {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    });
+
+    private static final ThreadLocal<Mac> HMAC_SHA256_TL = ThreadLocal.withInitial(() -> {
+        try {
+            return Mac.getInstance("HmacSHA256");
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("HmacSHA256 unavailable", e);
+        }
+    });
 
     private CredentialCrypto() {
     }
@@ -49,6 +66,10 @@ public final class CredentialCrypto {
         return secret;
     }
 
+    public static SecretKeySpec createServerHmacKey(byte[] serverSecret) {
+        return new SecretKeySpec(serverSecret, "HmacSHA256");
+    }
+
     public static String generateRawToken() {
         byte[] bytes = new byte[32];
         RANDOM.nextBytes(bytes);
@@ -56,23 +77,24 @@ public final class CredentialCrypto {
     }
 
     public static String sha256Hex(String input) {
-        try {
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            byte[] digest = md.digest(input.getBytes(StandardCharsets.UTF_8));
-            return HexFormat.of().formatHex(digest);
-        } catch (GeneralSecurityException e) {
-            throw new IllegalStateException("SHA-256 unavailable", e);
-        }
+        MessageDigest md = SHA256_TL.get();
+        md.reset();
+        byte[] digest = md.digest(input.getBytes(StandardCharsets.UTF_8));
+        return HexFormat.of().formatHex(digest);
     }
 
     public static String signToken(byte[] serverSecret, String schematicId, String rawToken) {
+        return signToken(createServerHmacKey(serverSecret), schematicId, rawToken);
+    }
+
+    public static String signToken(SecretKeySpec hmacKey, String schematicId, String rawToken) {
         try {
-            Mac mac = Mac.getInstance("HmacSHA256");
-            mac.init(new SecretKeySpec(serverSecret, "HmacSHA256"));
+            Mac mac = HMAC_SHA256_TL.get();
+            mac.init(hmacKey);
             byte[] data = (schematicId + ":" + rawToken).getBytes(StandardCharsets.UTF_8);
             return Base64.getUrlEncoder().withoutPadding().encodeToString(mac.doFinal(data));
         } catch (GeneralSecurityException e) {
-            throw new IllegalStateException("HmacSHA256 unavailable", e);
+            throw new IllegalStateException("HmacSHA256 init failed", e);
         }
     }
 
@@ -88,19 +110,21 @@ public final class CredentialCrypto {
     }
 
     public static boolean verifyServerSignature(byte[] serverSecret, String schematicId, String rawToken, String signature) {
-        if (serverSecret == null || schematicId == null || rawToken == null || signature == null) {
+        if (serverSecret == null) return false;
+        return verifyServerSignature(createServerHmacKey(serverSecret), schematicId, rawToken, signature);
+    }
+
+    public static boolean verifyServerSignature(SecretKeySpec hmacKey, String schematicId, String rawToken, String signature) {
+        if (hmacKey == null || schematicId == null || rawToken == null || signature == null) {
             return false;
         }
-        String expected = signToken(serverSecret, schematicId, rawToken);
+        String expected = signToken(hmacKey, schematicId, rawToken);
         return MessageDigest.isEqual(
                 expected.getBytes(StandardCharsets.UTF_8),
                 signature.getBytes(StandardCharsets.UTF_8)
         );
     }
 
-    /**
-     * Encrypts a {@link ClientCredential} into a portable {@code KYB1:<base64url>} envelope string.
-     */
     public static String encodeEnvelope(ClientCredential credential) {
         try {
             byte[] plaintext = GSON.toJson(credential).getBytes(StandardCharsets.UTF_8);
@@ -108,7 +132,7 @@ public final class CredentialCrypto {
             RANDOM.nextBytes(iv);
 
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.ENCRYPT_MODE, deriveEnvelopeKey(), new GCMParameterSpec(GCM_TAG_BITS, iv));
+            cipher.init(Cipher.ENCRYPT_MODE, CACHED_ENVELOPE_KEY, new GCMParameterSpec(GCM_TAG_BITS, iv));
             byte[] ciphertext = cipher.doFinal(plaintext);
 
             byte[] combined = new byte[iv.length + ciphertext.length];
@@ -121,9 +145,6 @@ public final class CredentialCrypto {
         }
     }
 
-    /**
-     * Decrypts a {@code KYB1:<base64url>} credential string or file contents back into a {@link ClientCredential}.
-     */
     public static ClientCredential decodeEnvelope(String rawText) throws IOException {
         if (rawText == null) {
             throw new IOException("Empty credential");
@@ -149,7 +170,7 @@ public final class CredentialCrypto {
 
         try {
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.DECRYPT_MODE, deriveEnvelopeKey(), new GCMParameterSpec(GCM_TAG_BITS, iv));
+            cipher.init(Cipher.DECRYPT_MODE, CACHED_ENVELOPE_KEY, new GCMParameterSpec(GCM_TAG_BITS, iv));
             byte[] plaintext = cipher.doFinal(ciphertext);
             ClientCredential cred = GSON.fromJson(new String(plaintext, StandardCharsets.UTF_8), ClientCredential.class);
             if (cred == null || !cred.isValidStructure()) {
@@ -161,9 +182,13 @@ public final class CredentialCrypto {
         }
     }
 
-    private static SecretKeySpec deriveEnvelopeKey() throws GeneralSecurityException {
-        MessageDigest md = MessageDigest.getInstance("SHA-256");
-        byte[] keyBytes = md.digest(ENVELOPE_KEY_MATERIAL);
-        return new SecretKeySpec(keyBytes, "AES");
+    private static SecretKeySpec createEnvelopeKey() {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] keyBytes = md.digest(ENVELOPE_KEY_MATERIAL);
+            return new SecretKeySpec(keyBytes, "AES");
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
     }
 }

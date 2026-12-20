@@ -143,6 +143,7 @@ public final class KybCommands {
                 source.sendFailure(Component.literal("Schematic not found."));
                 return 0;
             }
+            mgr.invalidatePreviewCache(fullId.get());
             source.sendSuccess(() -> Component.literal("Reset schematic '" + updated.get().name + "' to UNUSED (revertToOriginal=" + revertToOriginal + ").")
                     .withStyle(ChatFormatting.GREEN), true);
             return 1;

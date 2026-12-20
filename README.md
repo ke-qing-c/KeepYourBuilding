@@ -40,10 +40,10 @@
 
 | 目标环境 | 输出文件名 | Java 要求 | 依赖 |
 | :--- | :--- | :--- | :--- |
-| Fabric 1.21.1 | `dist/keepyourbuilding-fabric-1.21.1-1.0.0.jar` | Java 21+ | Fabric Loader 0.20.1+ & Fabric API |
-| NeoForge 1.21.1 | `dist/keepyourbuilding-neoforge-1.21.1-1.0.0.jar` | Java 21+ | NeoForge 21.1+ |
-| Fabric 26.1.2 | `dist/keepyourbuilding-fabric-26.1.2-1.0.0.jar` | Java 25+ | Fabric Loader 0.20.1+ & Fabric API |
-| NeoForge 26.1.2 | `dist/keepyourbuilding-neoforge-26.1.2-1.0.0.jar` | Java 25+ | NeoForge 26.1.2+ |
+| Fabric 1.21.1 | `dist/keepyourbuilding-fabric-1.21.1-1.0.1.jar` | Java 21+ | Fabric Loader 0.20.1+ & Fabric API |
+| NeoForge 1.21.1 | `dist/keepyourbuilding-neoforge-1.21.1-1.0.1.jar` | Java 21+ | NeoForge 21.1+ |
+| Fabric 26.1.2 | `dist/keepyourbuilding-fabric-26.1.2-1.0.1.jar` | Java 25+ | Fabric Loader 0.20.1+ & Fabric API |
+| NeoForge 26.1.2 | `dist/keepyourbuilding-neoforge-26.1.2-1.0.1.jar` | Java 25+ | NeoForge 26.1.2+ |
 
 > 客户端与服务端均需安装对应版本的模组 JAR。
 

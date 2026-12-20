@@ -8,7 +8,6 @@ import com.keepyourbuilding.core.model.MirrorMode;
 import com.keepyourbuilding.core.model.RotationStep;
 import com.keepyourbuilding.core.model.UndoSnapshotData;
 
-import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -22,16 +21,21 @@ import java.util.List;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 
+/**
+ * High-throughput, 100% format-v1 compatible codec for {@link UndoSnapshotData}.
+ */
 public final class UndoSnapshotCodec {
     private static final int MAX_VOLUME = 32_000_000;
+    private static final int UNDO_COMPRESSION_LEVEL = 3;
 
     private UndoSnapshotCodec() {
     }
 
     public static byte[] encode(UndoSnapshotData data) throws IOException {
-        ByteArrayOutputStream baos = new ByteArrayOutputStream(8192);
-        try (GZIPOutputStream gzip = new GZIPOutputStream(baos);
-             DataOutputStream out = new DataOutputStream(new BufferedOutputStream(gzip))) {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(16384);
+        try (GZIPOutputStream gzip = new SchematicCodec.LeveledGzipOutputStream(baos, SchematicCodec.IO_BUFFER_SIZE, UNDO_COMPRESSION_LEVEL);
+             BufferedOutputStream bos = new BufferedOutputStream(gzip, SchematicCodec.IO_BUFFER_SIZE);
+             DataOutputStream out = new DataOutputStream(bos)) {
             out.writeInt(KybConstants.UNDO_MAGIC);
             out.writeInt(KybConstants.UNDO_FORMAT_VERSION);
             out.writeUTF(data.schematicId());
@@ -56,9 +60,8 @@ public final class UndoSnapshotCodec {
 
             int[] indices = data.originalBlockIndices();
             SchematicCodec.writeVarInt(out, indices.length);
-            for (int idx : indices) {
-                SchematicCodec.writeVarInt(out, idx);
-            }
+            out.flush();
+            SchematicCodec.writeVarIntArrayBulk(bos, indices);
 
             byte[] mask = data.placedMask();
             out.writeInt(mask.length);
@@ -71,9 +74,7 @@ public final class UndoSnapshotCodec {
                 out.writeInt(be.y());
                 out.writeInt(be.z());
                 out.writeUTF(be.blockEntityId());
-                byte[] nbt = be.nbtBytes();
-                out.writeInt(nbt.length);
-                out.write(nbt);
+                be.writeNbtTo(out);
             }
 
             List<EntityRecord> entities = data.originalEntities();
@@ -83,9 +84,7 @@ public final class UndoSnapshotCodec {
                 out.writeDouble(ent.y());
                 out.writeDouble(ent.z());
                 out.writeUTF(ent.entityId());
-                byte[] nbt = ent.nbtBytes();
-                out.writeInt(nbt.length);
-                out.write(nbt);
+                ent.writeNbtTo(out);
             }
             out.flush();
         }
@@ -93,8 +92,9 @@ public final class UndoSnapshotCodec {
     }
 
     public static UndoSnapshotData decode(byte[] bytes) throws IOException {
-        try (GZIPInputStream gzip = new GZIPInputStream(new ByteArrayInputStream(bytes));
-             DataInputStream in = new DataInputStream(new BufferedInputStream(gzip))) {
+        try (GZIPInputStream gzip = new GZIPInputStream(new ByteArrayInputStream(bytes), SchematicCodec.IO_BUFFER_SIZE);
+             SchematicCodec.FastBufferedInputStream fbis = new SchematicCodec.FastBufferedInputStream(gzip, SchematicCodec.IO_BUFFER_SIZE);
+             DataInputStream in = new DataInputStream(fbis)) {
             int magic = in.readInt();
             if (magic != KybConstants.UNDO_MAGIC) {
                 throw new IOException("Invalid KYB undo magic: 0x" + Integer.toHexString(magic));
@@ -131,13 +131,7 @@ public final class UndoSnapshotCodec {
                 throw new IOException("Undo block array length mismatch");
             }
             int[] indices = new int[len];
-            for (int i = 0; i < len; i++) {
-                int idx = SchematicCodec.readVarInt(in);
-                if (idx < 0 || idx >= palette.size()) {
-                    throw new IOException("Undo palette index out of range");
-                }
-                indices[i] = idx;
-            }
+            fbis.readVarIntArrayBulk(indices, palette.size());
 
             int maskLen = in.readInt();
             int expectedMaskLen = (len + 7) >>> 3;

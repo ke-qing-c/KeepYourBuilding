@@ -6,11 +6,10 @@ import com.keepyourbuilding.core.crypto.ClientCredential;
 import com.keepyourbuilding.core.crypto.CredentialCrypto;
 import com.keepyourbuilding.core.io.SchematicCodec;
 import com.keepyourbuilding.core.io.UndoSnapshotCodec;
-import com.keepyourbuilding.core.model.MirrorMode;
-import com.keepyourbuilding.core.model.RotationStep;
 import com.keepyourbuilding.core.model.SchematicData;
 import com.keepyourbuilding.core.model.UndoSnapshotData;
 
+import javax.crypto.spec.SecretKeySpec;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
@@ -24,27 +23,15 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Stream;
 
 /**
- * Thread-safe, atomic server-side schematic archive repository.
- *
- * Directory layout (independent of Minecraft world/ folder):
- * <pre>
- * &lt;storageRoot&gt;/
- * ├── server_secret.key
- * ├── audit.log
- * ├── schematics/
- * │   └── &lt;creatorUuid&gt;/
- * │       └── &lt;schematicId&gt;/
- * │           ├── meta.json
- * │           ├── original.kyb   (permanent read-only archive, NEVER deleted or overwritten)
- * │           └── active.kyb     (latest recaptured building state after Undo)
- * └── undo/
- *     └── &lt;schematicId&gt;.kybundo  (persisted 7-real-day terrain snapshot)
- * </pre>
+ * Thread-safe, write-through cached atomic server-side schematic archive repository.
+ * Metadata and undo-snapshot presence are cached in memory for zero-disk-I/O queries and credential checks,
+ * while all mutations are durably persisted atomically to disk.
  */
 public final class SchematicRepository {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
@@ -56,9 +43,11 @@ public final class SchematicRepository {
     private final Path schematicsDir;
     private final Path undoDir;
     private final Path auditLogFile;
-    private final byte[] serverSecret;
+    private final SecretKeySpec serverHmacKey;
 
     private final Map<String, Path> idToDirIndex = new ConcurrentHashMap<>();
+    private final Map<String, SchematicMetadata> metadataCache = new ConcurrentHashMap<>();
+    private final Set<String> undoPresentSet = ConcurrentHashMap.newKeySet();
     private final Map<String, Object> locks = new ConcurrentHashMap<>();
 
     public record SaveResult(SchematicMetadata metadata, ClientCredential credential, String encodedEnvelope) {
@@ -74,7 +63,8 @@ public final class SchematicRepository {
         this.auditLogFile = this.storageRoot.resolve("audit.log");
         Files.createDirectories(this.schematicsDir);
         Files.createDirectories(this.undoDir);
-        this.serverSecret = CredentialCrypto.loadOrCreateServerSecret(this.storageRoot.resolve("server_secret.key"));
+        byte[] serverSecret = CredentialCrypto.loadOrCreateServerSecret(this.storageRoot.resolve("server_secret.key"));
+        this.serverHmacKey = CredentialCrypto.createServerHmacKey(serverSecret);
         rebuildIndexAndRecoverTransientStates();
     }
 
@@ -88,6 +78,20 @@ public final class SchematicRepository {
 
     public synchronized void rebuildIndexAndRecoverTransientStates() throws IOException {
         idToDirIndex.clear();
+        metadataCache.clear();
+        undoPresentSet.clear();
+
+        if (Files.exists(undoDir)) {
+            try (Stream<Path> undoFiles = Files.list(undoDir)) {
+                undoFiles.filter(Files::isRegularFile).forEach(p -> {
+                    String fn = p.getFileName().toString();
+                    if (fn.endsWith(".kybundo")) {
+                        undoPresentSet.add(fn.substring(0, fn.length() - ".kybundo".length()));
+                    }
+                });
+            }
+        }
+
         if (!Files.exists(schematicsDir)) {
             return;
         }
@@ -105,24 +109,20 @@ public final class SchematicRepository {
                     Path dir = metaFile.getParent();
                     idToDirIndex.put(meta.id, dir);
 
-                    // Recover cleanly from server crashes mid-operation
-                    if (meta.state == SchematicState.PLACING) {
-                        meta.state = Files.exists(undoFileFor(meta.id)) ? SchematicState.USED : SchematicState.UNUSED;
-                        writeMetadataAtomic(dir, meta);
-                    } else if (meta.state == SchematicState.UNDOING) {
-                        meta.state = Files.exists(undoFileFor(meta.id)) ? SchematicState.USED : SchematicState.UNUSED;
+                    if (meta.state == SchematicState.PLACING || meta.state == SchematicState.UNDOING) {
+                        meta.state = undoPresentSet.contains(meta.id) ? SchematicState.USED : SchematicState.UNUSED;
                         writeMetadataAtomic(dir, meta);
                     }
+                    metadataCache.put(meta.id, meta.copy());
                 } catch (IOException ignored) {
-                    // Ignore malformed folder
                 }
             }
         }
     }
 
-    public int countByCreator(String creatorUuid) throws IOException {
+    public int countByCreator(String creatorUuid) {
         int count = 0;
-        for (SchematicMetadata meta : listAllMetadata()) {
+        for (SchematicMetadata meta : metadataCache.values()) {
             if (creatorUuid.equals(meta.creatorUuid)) {
                 count++;
             }
@@ -130,36 +130,18 @@ public final class SchematicRepository {
         return count;
     }
 
-    public List<SchematicMetadata> listAllMetadata() throws IOException {
-        List<SchematicMetadata> result = new ArrayList<>();
-        for (Map.Entry<String, Path> entry : idToDirIndex.entrySet()) {
-            Path metaPath = entry.getValue().resolve(META_FILE);
-            if (Files.exists(metaPath)) {
-                try {
-                    SchematicMetadata meta = readMetadataFile(metaPath);
-                    if (meta != null) {
-                        result.add(meta);
-                    }
-                } catch (IOException ignored) {
-                }
-            }
+    public List<SchematicMetadata> listAllMetadata() {
+        List<SchematicMetadata> result = new ArrayList<>(metadataCache.size());
+        for (SchematicMetadata meta : metadataCache.values()) {
+            result.add(meta.copy());
         }
         result.sort(Comparator.comparingLong((SchematicMetadata m) -> m.createdAt).reversed());
         return result;
     }
 
-    public Optional<SchematicMetadata> getMetadata(String schematicId) throws IOException {
-        Path dir = idToDirIndex.get(schematicId);
-        if (dir == null) {
-            return Optional.empty();
-        }
-        synchronized (lockFor(schematicId)) {
-            Path metaPath = dir.resolve(META_FILE);
-            if (!Files.exists(metaPath)) {
-                return Optional.empty();
-            }
-            return Optional.ofNullable(readMetadataFile(metaPath));
-        }
+    public Optional<SchematicMetadata> getMetadata(String schematicId) {
+        SchematicMetadata cached = metadataCache.get(schematicId);
+        return cached == null ? Optional.empty() : Optional.of(cached.copy());
     }
 
     public SaveResult saveNewSchematic(
@@ -176,7 +158,7 @@ public final class SchematicRepository {
 
         String rawToken = CredentialCrypto.generateRawToken();
         String keyHash = CredentialCrypto.sha256Hex(rawToken);
-        String signature = CredentialCrypto.signToken(serverSecret, id, rawToken);
+        String signature = CredentialCrypto.signToken(serverHmacKey, id, rawToken);
 
         SchematicMetadata meta = new SchematicMetadata();
         meta.id = id;
@@ -205,6 +187,7 @@ public final class SchematicRepository {
             writeBytesAtomic(dir.resolve(ORIGINAL_FILE), SchematicCodec.encode(data));
             writeMetadataAtomic(dir, meta);
             idToDirIndex.put(id, dir);
+            metadataCache.put(id, meta.copy());
         }
 
         ClientCredential cred = new ClientCredential(
@@ -221,20 +204,20 @@ public final class SchematicRepository {
     }
 
     /**
-     * Pure key verification ("一图一证 + 纯认密钥不限账号").
+     * Zero-disk-I/O pure key verification ("一图一证 + 纯认密钥不限账号").
      */
     public VerificationResult verifyCredential(
             String schematicId,
             String rawToken,
             String signature,
             boolean requireServerSignature
-    ) throws IOException {
-        Path dir = idToDirIndex.get(schematicId);
-        if (dir == null) {
+    ) {
+        SchematicMetadata cached = metadataCache.get(schematicId);
+        if (cached == null) {
             return new VerificationResult(false, "not_found", null, false);
         }
         synchronized (lockFor(schematicId)) {
-            SchematicMetadata meta = readMetadataFile(dir.resolve(META_FILE));
+            SchematicMetadata meta = metadataCache.get(schematicId);
             if (meta == null) {
                 return new VerificationResult(false, "not_found", null, false);
             }
@@ -242,11 +225,10 @@ public final class SchematicRepository {
                 return new VerificationResult(false, "invalid_key", null, false);
             }
             if (requireServerSignature
-                    && !CredentialCrypto.verifyServerSignature(serverSecret, schematicId, rawToken, signature)) {
+                    && !CredentialCrypto.verifyServerSignature(serverHmacKey, schematicId, rawToken, signature)) {
                 return new VerificationResult(false, "invalid_signature", null, false);
             }
-            boolean hasUndo = Files.exists(undoFileFor(schematicId));
-            return new VerificationResult(true, "ok", meta.copy(), hasUndo);
+            return new VerificationResult(true, "ok", meta.copy(), undoPresentSet.contains(schematicId));
         }
     }
 
@@ -256,7 +238,7 @@ public final class SchematicRepository {
             throw new IOException("Schematic not found: " + schematicId);
         }
         synchronized (lockFor(schematicId)) {
-            SchematicMetadata meta = readMetadataFile(dir.resolve(META_FILE));
+            SchematicMetadata meta = metadataCache.get(schematicId);
             if (meta == null) {
                 throw new IOException("Schematic metadata missing: " + schematicId);
             }
@@ -278,9 +260,6 @@ public final class SchematicRepository {
         }
     }
 
-    /**
-     * Atomically reserves a schematic for placement so duplicate concurrent requests cannot place it twice.
-     */
     public boolean beginPlacement(
             String schematicId,
             String rawToken,
@@ -292,7 +271,7 @@ public final class SchematicRepository {
             return false;
         }
         synchronized (lockFor(schematicId)) {
-            SchematicMetadata meta = readMetadataFile(dir.resolve(META_FILE));
+            SchematicMetadata meta = metadataCache.get(schematicId);
             if (meta == null) {
                 return false;
             }
@@ -300,7 +279,7 @@ public final class SchematicRepository {
                 return false;
             }
             if (requireServerSignature
-                    && !CredentialCrypto.verifyServerSignature(serverSecret, schematicId, rawToken, signature)) {
+                    && !CredentialCrypto.verifyServerSignature(serverHmacKey, schematicId, rawToken, signature)) {
                 return false;
             }
             if (meta.state != SchematicState.UNUSED) {
@@ -318,7 +297,7 @@ public final class SchematicRepository {
             return;
         }
         synchronized (lockFor(schematicId)) {
-            SchematicMetadata meta = readMetadataFile(dir.resolve(META_FILE));
+            SchematicMetadata meta = metadataCache.get(schematicId);
             if (meta != null && meta.state == SchematicState.PLACING) {
                 meta.state = SchematicState.UNUSED;
                 writeMetadataAtomic(dir, meta);
@@ -326,9 +305,6 @@ public final class SchematicRepository {
         }
     }
 
-    /**
-     * Marks the schematic USED (never deleting original.kyb) and persists the 7-day Undo terrain snapshot.
-     */
     public SchematicMetadata completePlacement(
             String schematicId,
             UndoSnapshotData undoSnapshot,
@@ -340,15 +316,17 @@ public final class SchematicRepository {
             throw new IOException("Schematic not found: " + schematicId);
         }
         synchronized (lockFor(schematicId)) {
-            SchematicMetadata meta = readMetadataFile(dir.resolve(META_FILE));
+            SchematicMetadata meta = metadataCache.get(schematicId);
             if (meta == null) {
                 throw new IOException("Schematic metadata missing: " + schematicId);
             }
             if (undoSnapshot != null && undoSnapshot.undoDeadlineMillis() > undoSnapshot.placedAtMillis()) {
                 writeBytesAtomic(undoFileFor(schematicId), UndoSnapshotCodec.encode(undoSnapshot));
+                undoPresentSet.add(schematicId);
                 meta.undoDeadline = undoSnapshot.undoDeadlineMillis();
             } else {
                 Files.deleteIfExists(undoFileFor(schematicId));
+                undoPresentSet.remove(schematicId);
                 meta.undoDeadline = 0;
             }
 
@@ -388,7 +366,7 @@ public final class SchematicRepository {
             return Optional.empty();
         }
         synchronized (lockFor(schematicId)) {
-            SchematicMetadata meta = readMetadataFile(dir.resolve(META_FILE));
+            SchematicMetadata meta = metadataCache.get(schematicId);
             if (meta == null || meta.state != SchematicState.USED) {
                 return Optional.empty();
             }
@@ -397,7 +375,7 @@ public final class SchematicRepository {
                     return Optional.empty();
                 }
                 if (requireServerSignature
-                        && !CredentialCrypto.verifyServerSignature(serverSecret, schematicId, rawToken, signature)) {
+                        && !CredentialCrypto.verifyServerSignature(serverHmacKey, schematicId, rawToken, signature)) {
                     return Optional.empty();
                 }
                 if (!meta.isUndoWindowOpen(System.currentTimeMillis())) {
@@ -406,6 +384,7 @@ public final class SchematicRepository {
             }
             Path undoFile = undoFileFor(schematicId);
             if (!Files.exists(undoFile)) {
+                undoPresentSet.remove(schematicId);
                 return Optional.empty();
             }
             UndoSnapshotData snapshot = UndoSnapshotCodec.readFromFile(undoFile);
@@ -421,7 +400,7 @@ public final class SchematicRepository {
             return;
         }
         synchronized (lockFor(schematicId)) {
-            SchematicMetadata meta = readMetadataFile(dir.resolve(META_FILE));
+            SchematicMetadata meta = metadataCache.get(schematicId);
             if (meta != null && meta.state == SchematicState.UNDOING) {
                 meta.state = SchematicState.USED;
                 writeMetadataAtomic(dir, meta);
@@ -429,12 +408,6 @@ public final class SchematicRepository {
         }
     }
 
-    /**
-     * Completes an Undo:
-     * 1. Keeps {@code original.kyb} completely intact as a permanent read-only archive.
-     * 2. Writes the recaptured live building state to {@code active.kyb} (anti-dupe!).
-     * 3. Removes the consumed undo snapshot and restores {@code UNUSED} eligibility.
-     */
     public SchematicMetadata completeUndo(
             String schematicId,
             SchematicData recapturedCurrentState,
@@ -445,12 +418,13 @@ public final class SchematicRepository {
             throw new IOException("Schematic not found: " + schematicId);
         }
         synchronized (lockFor(schematicId)) {
-            SchematicMetadata meta = readMetadataFile(dir.resolve(META_FILE));
+            SchematicMetadata meta = metadataCache.get(schematicId);
             if (meta == null) {
                 throw new IOException("Schematic metadata missing: " + schematicId);
             }
             writeBytesAtomic(dir.resolve(ACTIVE_FILE), SchematicCodec.encode(recapturedCurrentState));
             Files.deleteIfExists(undoFileFor(schematicId));
+            undoPresentSet.remove(schematicId);
 
             meta.hasActiveRevision = true;
             meta.state = SchematicState.UNUSED;
@@ -484,13 +458,14 @@ public final class SchematicRepository {
             return Optional.empty();
         }
         synchronized (lockFor(schematicId)) {
-            SchematicMetadata meta = readMetadataFile(dir.resolve(META_FILE));
+            SchematicMetadata meta = metadataCache.get(schematicId);
             if (meta == null) {
                 return Optional.empty();
             }
             meta.state = SchematicState.UNUSED;
             meta.undoDeadline = 0;
             Files.deleteIfExists(undoFileFor(schematicId));
+            undoPresentSet.remove(schematicId);
 
             if (revertToOriginal) {
                 meta.hasActiveRevision = false;
@@ -519,13 +494,13 @@ public final class SchematicRepository {
             return Optional.empty();
         }
         synchronized (lockFor(schematicId)) {
-            SchematicMetadata meta = readMetadataFile(dir.resolve(META_FILE));
+            SchematicMetadata meta = metadataCache.get(schematicId);
             if (meta == null) {
                 return Optional.empty();
             }
             String rawToken = CredentialCrypto.generateRawToken();
             String keyHash = CredentialCrypto.sha256Hex(rawToken);
-            String signature = CredentialCrypto.signToken(serverSecret, schematicId, rawToken);
+            String signature = CredentialCrypto.signToken(serverHmacKey, schematicId, rawToken);
 
             meta.keyHash = keyHash;
             meta.keyIssuedAt = System.currentTimeMillis();
@@ -558,7 +533,7 @@ public final class SchematicRepository {
     }
 
     public boolean hasUndoSnapshot(String schematicId) {
-        return Files.exists(undoFileFor(schematicId));
+        return undoPresentSet.contains(schematicId);
     }
 
     private Path undoFileFor(String schematicId) {

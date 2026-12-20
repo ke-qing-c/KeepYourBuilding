@@ -73,10 +73,12 @@ public final class KeepYourBuildingNeoForgeClient {
     }
 
     private static void onRenderLevel(RenderLevelStageEvent.AfterTranslucentBlocks event) {
+        var camState = event.getLevelRenderState().cameraRenderState;
         KybWorldRenderer.renderWorld(
                 event.getPoseStack(),
                 Minecraft.getInstance().renderBuffers().bufferSource(),
-                event.getLevelRenderState().cameraRenderState.pos
+                camState.pos,
+                camState.cullFrustum
         );
     }
 

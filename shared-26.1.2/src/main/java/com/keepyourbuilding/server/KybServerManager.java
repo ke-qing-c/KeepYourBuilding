@@ -11,7 +11,9 @@ import com.keepyourbuilding.core.model.RotationStep;
 import com.keepyourbuilding.core.model.SchematicData;
 import com.keepyourbuilding.core.model.SchematicTransform;
 import com.keepyourbuilding.core.model.UndoSnapshotData;
+import com.keepyourbuilding.core.model.VoxelOpList;
 import com.keepyourbuilding.core.net.ChunkedTransfer;
+import com.keepyourbuilding.core.net.PreviewCache;
 import com.keepyourbuilding.core.storage.SchematicMetadata;
 import com.keepyourbuilding.core.storage.SchematicRepository;
 import com.keepyourbuilding.core.storage.SchematicState;
@@ -25,7 +27,11 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -48,7 +54,9 @@ public final class KybServerManager {
     private final Path configFile;
     private ServerConfig config;
     private SchematicRepository repository;
+    private Set<Block> protectedTargetBlocks;
 
+    private final PreviewCache previewCache = new PreviewCache(8, 8L * 1024 * 1024);
     private final Map<String, ActiveJob> activeJobs = new ConcurrentHashMap<>();
 
     private interface ActiveJob {
@@ -59,6 +67,7 @@ public final class KybServerManager {
         this.server = server;
         this.configFile = KybCommon.platform().getConfigDir().resolve(KybCommon.MOD_ID).resolve("server.json");
         this.config = ServerConfig.loadOrCreate(this.configFile);
+        this.protectedTargetBlocks = WorldSchematicEngine.resolveBlockIdentitySet(this.config.protectedTargetBlockSet);
         Path storageRoot = this.config.resolveStoragePath(KybCommon.platform().getServerRootDir(server));
         this.repository = new SchematicRepository(storageRoot);
         KybCommon.LOGGER.info("KeepYourBuilding (26.1.2) initialized. Storage folder: {}", storageRoot);
@@ -75,6 +84,7 @@ public final class KybServerManager {
     public static synchronized void onServerStopped() {
         if (instance != null) {
             instance.activeJobs.clear();
+            instance.previewCache.clear();
             instance = null;
         }
     }
@@ -91,8 +101,14 @@ public final class KybServerManager {
         return repository;
     }
 
+    public void invalidatePreviewCache(String schematicId) {
+        previewCache.invalidateByPrefix(schematicId);
+    }
+
     public synchronized void reloadConfig() throws IOException {
         this.config = ServerConfig.loadOrCreate(this.configFile);
+        this.protectedTargetBlocks = WorldSchematicEngine.resolveBlockIdentitySet(this.config.protectedTargetBlockSet);
+        this.previewCache.clear();
         Path newRoot = this.config.resolveStoragePath(KybCommon.platform().getServerRootDir(server));
         if (!newRoot.equals(this.repository.storageRoot())) {
             this.repository = new SchematicRepository(newRoot);
@@ -103,6 +119,7 @@ public final class KybServerManager {
 
     public synchronized void saveConfig() throws IOException {
         this.config.save(this.configFile);
+        this.protectedTargetBlocks = WorldSchematicEngine.resolveBlockIdentitySet(this.config.protectedTargetBlockSet);
     }
 
     public void onServerTick() {
@@ -205,31 +222,24 @@ public final class KybServerManager {
         long now = System.currentTimeMillis();
         List<KybPayloads.SchematicStatusView> views = new ArrayList<>(payload.entries().size());
         for (KybPayloads.CredentialCheckEntry entry : payload.entries()) {
-            try {
-                SchematicRepository.VerificationResult res = repository.verifyCredential(
-                        entry.schematicId(), entry.token(), entry.signature(), config.requireServerSignature);
-                if (!res.valid() || res.metadata() == null) {
-                    views.add(new KybPayloads.SchematicStatusView(
-                            entry.schematicId(), "", "",
-                            "not_found".equals(res.reason()) ? "NOT_FOUND" : "INVALID",
-                            0, 0, 0, false, 0, false, false, 0L, "", 0, 0, 0
-                    ));
-                } else {
-                    SchematicMetadata m = res.metadata();
-                    boolean undoable = res.undoSnapshotPresent() && m.isUndoWindowOpen(now);
-                    views.add(new KybPayloads.SchematicStatusView(
-                            m.id, m.name, m.creatorName, m.state.name(),
-                            m.sizeX, m.sizeY, m.sizeZ,
-                            m.hasNonVanillaBlocks, m.nonVanillaBlockCount,
-                            m.hasActiveRevision, undoable, m.undoDeadline,
-                            m.lastPlacedDimension == null ? "" : m.lastPlacedDimension,
-                            m.lastPlacedX, m.lastPlacedY, m.lastPlacedZ
-                    ));
-                }
-            } catch (IOException e) {
+            SchematicRepository.VerificationResult res = repository.verifyCredential(
+                    entry.schematicId(), entry.token(), entry.signature(), config.requireServerSignature);
+            if (!res.valid() || res.metadata() == null) {
                 views.add(new KybPayloads.SchematicStatusView(
-                        entry.schematicId(), "", "", "INVALID",
+                        entry.schematicId(), "", "",
+                        "not_found".equals(res.reason()) ? "NOT_FOUND" : "INVALID",
                         0, 0, 0, false, 0, false, false, 0L, "", 0, 0, 0
+                ));
+            } else {
+                SchematicMetadata m = res.metadata();
+                boolean undoable = res.undoSnapshotPresent() && m.isUndoWindowOpen(now);
+                views.add(new KybPayloads.SchematicStatusView(
+                        m.id, m.name, m.creatorName, m.state.name(),
+                        m.sizeX, m.sizeY, m.sizeZ,
+                        m.hasNonVanillaBlocks, m.nonVanillaBlockCount,
+                        m.hasActiveRevision, undoable, m.undoDeadline,
+                        m.lastPlacedDimension == null ? "" : m.lastPlacedDimension,
+                        m.lastPlacedX, m.lastPlacedY, m.lastPlacedZ
                 ));
             }
         }
@@ -244,12 +254,18 @@ public final class KybServerManager {
         try {
             SchematicRepository.VerificationResult res = repository.verifyCredential(
                     payload.schematicId(), payload.token(), payload.signature(), config.requireServerSignature);
-            if (!res.valid()) {
+            if (!res.valid() || res.metadata() == null) {
                 sendResult(player, false, "msg.keepyourbuilding.credential_invalid", "", "", false);
                 return;
             }
-            SchematicData data = repository.loadActiveSchematic(payload.schematicId());
-            byte[] previewBytes = SchematicCodec.encodePreviewOnly(data);
+            SchematicMetadata m = res.metadata();
+            String cacheKey = payload.schematicId() + ":" + m.hasActiveRevision + ":" + m.undoCount;
+            byte[] previewBytes = previewCache.get(cacheKey);
+            if (previewBytes == null) {
+                SchematicData data = repository.loadActiveSchematic(payload.schematicId());
+                previewBytes = SchematicCodec.encodePreviewOnly(data);
+                previewCache.put(cacheKey, previewBytes);
+            }
             int transferId = TRANSFER_IDS.getAndIncrement();
             List<ChunkedTransfer.Chunk> chunks = ChunkedTransfer.split(transferId, previewBytes);
             for (ChunkedTransfer.Chunk chunk : chunks) {
@@ -314,7 +330,7 @@ public final class KybServerManager {
             );
             activeJobs.put(payload.schematicId(), job);
             sendResult(player, true, "msg.keepyourbuilding.place_started",
-                    verify.metadata().name, String.valueOf(data.volume()), false);
+                    verify.metadata().name, String.valueOf(data.nonAirBlockCount()), false);
         } catch (Exception e) {
             KybCommon.LOGGER.error("Failed to start placement for {}", payload.schematicId(), e);
             try {
@@ -402,8 +418,8 @@ public final class KybServerManager {
 
         private final BlockState[] resolvedPalette;
         private final Set<String> missingBlocks = new LinkedHashSet<>();
-        private final List<int[]> pass1Solid = new ArrayList<>();
-        private final List<int[]> pass2Support = new ArrayList<>();
+        private VoxelOpList pass1Solid;
+        private VoxelOpList pass2Support;
         private UndoSnapshotData undoSnapshot;
 
         private int phase = 0;
@@ -443,15 +459,17 @@ public final class KybServerManager {
             if (phase == 1) {
                 int processed = 0;
                 BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
-                while (cursor < pass1Solid.size() && processed < budget) {
-                    int[] op = pass1Solid.get(cursor++);
-                    pos.set(origin.getX() + op[0], origin.getY() + op[1], origin.getZ() + op[2]);
+                int ox = origin.getX(), oy = origin.getY(), oz = origin.getZ();
+                int total1 = pass1Solid.size();
+                while (cursor < total1 && processed < budget) {
+                    int i = cursor++;
+                    pos.set(ox + pass1Solid.x(i), oy + pass1Solid.y(i), oz + pass1Solid.z(i));
                     WorldSchematicEngine.clearBlockEntitySafely(level, pos);
-                    level.setBlock(pos, resolvedPalette[op[3]], WorldSchematicEngine.PLACE_FLAGS);
+                    level.setBlock(pos, resolvedPalette[pass1Solid.paletteIndex(i)], WorldSchematicEngine.PLACE_FLAGS);
                     processed++;
                 }
                 reportProgress();
-                if (cursor >= pass1Solid.size()) {
+                if (cursor >= total1) {
                     phase = 2;
                     cursor = 0;
                 }
@@ -460,15 +478,17 @@ public final class KybServerManager {
             if (phase == 2) {
                 int processed = 0;
                 BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
-                while (cursor < pass2Support.size() && processed < budget) {
-                    int[] op = pass2Support.get(cursor++);
-                    pos.set(origin.getX() + op[0], origin.getY() + op[1], origin.getZ() + op[2]);
+                int ox = origin.getX(), oy = origin.getY(), oz = origin.getZ();
+                int total2 = pass2Support.size();
+                while (cursor < total2 && processed < budget) {
+                    int i = cursor++;
+                    pos.set(ox + pass2Support.x(i), oy + pass2Support.y(i), oz + pass2Support.z(i));
                     WorldSchematicEngine.clearBlockEntitySafely(level, pos);
-                    level.setBlock(pos, resolvedPalette[op[3]], WorldSchematicEngine.PLACE_FLAGS);
+                    level.setBlock(pos, resolvedPalette[pass2Support.paletteIndex(i)], WorldSchematicEngine.PLACE_FLAGS);
                     processed++;
                 }
                 reportProgress();
-                if (cursor >= pass2Support.size()) {
+                if (cursor >= total2) {
                     phase = 3;
                 }
                 return false;
@@ -520,66 +540,31 @@ public final class KybServerManager {
 
         private void prepare() {
             List<BlockStateEntry> pal = data.palette();
-            boolean[] isUnknownBlock = new boolean[pal.size()];
-            for (int i = 0; i < pal.size(); i++) {
+            int palSize = pal.size();
+            boolean[] isUnknownBlock = new boolean[palSize];
+            boolean[] paletteSupportDependent = new boolean[palSize];
+            for (int i = 0; i < palSize; i++) {
                 int before = missingBlocks.size();
-                resolvedPalette[i] = WorldSchematicEngine.resolveBlockState(
+                BlockState st = WorldSchematicEngine.resolveBlockState(
                         level, pal.get(i), data.dataVersion(), mirror, rotation, missingBlocks);
+                resolvedPalette[i] = st;
                 if (missingBlocks.size() > before) {
                     isUnknownBlock[i] = true;
                 }
-            }
-
-            int outVolume = outSizeX * outSizeY * outSizeZ;
-            byte[] placedMask = new byte[(outVolume + 7) >>> 3];
-            BlockPos.MutableBlockPos cursorPos = new BlockPos.MutableBlockPos();
-
-            for (int y = 0; y < data.sizeY(); y++) {
-                for (int z = 0; z < data.sizeZ(); z++) {
-                    for (int x = 0; x < data.sizeX(); x++) {
-                        int srcIdx = data.indexOf(x, y, z);
-                        int pIdx = data.blockIndices()[srcIdx];
-                        BlockStateEntry srcEntry = pal.get(pIdx);
-                        if (ignoreAir && srcEntry.isAir()) {
-                            continue;
-                        }
-                        SchematicTransform.IntVec3 t = SchematicTransform.transformBlock(
-                                x, y, z, data.sizeX(), data.sizeZ(), mirror, rotation);
-                        cursorPos.set(origin.getX() + t.x(), origin.getY() + t.y(), origin.getZ() + t.z());
-
-                        BlockState existing = level.getBlockState(cursorPos);
-                        String existingId = WorldSchematicEngine.toBlockStateEntry(existing).blockId();
-                        if (config.protectedTargetBlockSet.contains(existingId)) {
-                            skippedProtectedOrUnknown++;
-                            continue;
-                        }
-                        if (isUnknownBlock[pIdx]) {
-                            skippedProtectedOrUnknown++;
-                            if (ignoreAir) {
-                                continue;
-                            }
-                        }
-
-                        int dstIdx = (t.y() * outSizeZ + t.z()) * outSizeX + t.x();
-                        UndoSnapshotData.setBit(placedMask, dstIdx);
-
-                        BlockState targetState = resolvedPalette[pIdx];
-                        if (WorldSchematicEngine.isSupportDependent(targetState, level, cursorPos)) {
-                            pass2Support.add(new int[]{t.x(), t.y(), t.z(), pIdx});
-                        } else {
-                            pass1Solid.add(new int[]{t.x(), t.y(), t.z(), pIdx});
-                        }
-                    }
-                }
+                paletteSupportDependent[i] = WorldSchematicEngine.isSupportDependentPalette(st);
             }
 
             long now = System.currentTimeMillis();
             long deadline = config.undoWindowMillis() > 0 ? now + config.undoWindowMillis() : 0L;
-            this.undoSnapshot = WorldSchematicEngine.captureOriginalTerrainForUndo(
-                    level, schematicId, origin, outSizeX, outSizeY, outSizeZ,
-                    rotation, mirror, ignoreAir, placedMask, now, deadline,
-                    playerUuid.toString(), playerName
+            WorldSchematicEngine.PreparedPlacement prep = WorldSchematicEngine.preparePlacementSinglePass(
+                    level, schematicId, data, resolvedPalette, isUnknownBlock, paletteSupportDependent,
+                    origin, outSizeX, outSizeY, outSizeZ, rotation, mirror, ignoreAir,
+                    protectedTargetBlocks, now, deadline, playerUuid.toString(), playerName
             );
+            this.undoSnapshot = prep.undoSnapshot();
+            this.pass1Solid = prep.pass1Solid();
+            this.pass2Support = prep.pass2Support();
+            this.skippedProtectedOrUnknown = prep.skippedProtectedOrUnknown();
         }
 
         private void reportProgress() {
@@ -610,8 +595,8 @@ public final class KybServerManager {
 
         private SchematicData recapturedState;
         private BlockState[] resolvedOriginalPalette;
-        private final List<int[]> pass1Solid = new ArrayList<>();
-        private final List<int[]> pass2Support = new ArrayList<>();
+        private VoxelOpList pass1Solid;
+        private VoxelOpList pass2Support;
         private int phase = 0;
         private int cursor = 0;
 
@@ -636,14 +621,16 @@ public final class KybServerManager {
             if (phase == 1) {
                 int processed = 0;
                 BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
-                while (cursor < pass1Solid.size() && processed < budget) {
-                    int[] op = pass1Solid.get(cursor++);
-                    pos.set(origin.getX() + op[0], origin.getY() + op[1], origin.getZ() + op[2]);
+                int ox = origin.getX(), oy = origin.getY(), oz = origin.getZ();
+                int total1 = pass1Solid.size();
+                while (cursor < total1 && processed < budget) {
+                    int i = cursor++;
+                    pos.set(ox + pass1Solid.x(i), oy + pass1Solid.y(i), oz + pass1Solid.z(i));
                     WorldSchematicEngine.clearBlockEntitySafely(level, pos);
-                    level.setBlock(pos, resolvedOriginalPalette[op[3]], WorldSchematicEngine.PLACE_FLAGS);
+                    level.setBlock(pos, resolvedOriginalPalette[pass1Solid.paletteIndex(i)], WorldSchematicEngine.PLACE_FLAGS);
                     processed++;
                 }
-                if (cursor >= pass1Solid.size()) {
+                if (cursor >= total1) {
                     phase = 2;
                     cursor = 0;
                 }
@@ -652,14 +639,16 @@ public final class KybServerManager {
             if (phase == 2) {
                 int processed = 0;
                 BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
-                while (cursor < pass2Support.size() && processed < budget) {
-                    int[] op = pass2Support.get(cursor++);
-                    pos.set(origin.getX() + op[0], origin.getY() + op[1], origin.getZ() + op[2]);
+                int ox = origin.getX(), oy = origin.getY(), oz = origin.getZ();
+                int total2 = pass2Support.size();
+                while (cursor < total2 && processed < budget) {
+                    int i = cursor++;
+                    pos.set(ox + pass2Support.x(i), oy + pass2Support.y(i), oz + pass2Support.z(i));
                     WorldSchematicEngine.clearBlockEntitySafely(level, pos);
-                    level.setBlock(pos, resolvedOriginalPalette[op[3]], WorldSchematicEngine.PLACE_FLAGS);
+                    level.setBlock(pos, resolvedOriginalPalette[pass2Support.paletteIndex(i)], WorldSchematicEngine.PLACE_FLAGS);
                     processed++;
                 }
-                if (cursor >= pass2Support.size()) {
+                if (cursor >= total2) {
                     phase = 3;
                 }
                 return false;
@@ -683,6 +672,7 @@ public final class KybServerManager {
 
             try {
                 repository.completeUndo(schematicId, recapturedState, actorName);
+                previewCache.invalidateByPrefix(schematicId);
             } catch (IOException e) {
                 KybCommon.LOGGER.error("Failed to commit Undo recapture for {}", schematicId, e);
             }
@@ -695,43 +685,85 @@ public final class KybServerManager {
         }
 
         private void prepareAndRecapture() {
-            int minCx = origin.getX() >> 4;
-            int maxCx = (origin.getX() + snapshot.sizeX() - 1) >> 4;
-            int minCz = origin.getZ() >> 4;
-            int maxCz = (origin.getZ() + snapshot.sizeZ() - 1) >> 4;
+            int ox = origin.getX(), oy = origin.getY(), oz = origin.getZ();
+            int maxX = ox + snapshot.sizeX() - 1;
+            int maxY = oy + snapshot.sizeY() - 1;
+            int maxZ = oz + snapshot.sizeZ() - 1;
+            int minCx = ox >> 4, maxCx = maxX >> 4;
+            int minCz = oz >> 4, maxCz = maxZ >> 4;
             for (int cx = minCx; cx <= maxCx; cx++) {
                 for (int cz = minCz; cz <= maxCz; cz++) {
                     level.getChunk(cx, cz);
                 }
             }
 
-            BlockPos endPos = origin.offset(snapshot.sizeX() - 1, snapshot.sizeY() - 1, snapshot.sizeZ() - 1);
+            BlockPos endPos = new BlockPos(maxX, maxY, maxZ);
             WorldSchematicEngine.CaptureResult captured =
                     WorldSchematicEngine.captureRegion(level, origin, endPos, config, snapshot);
             this.recapturedState = captured.data();
 
             List<BlockStateEntry> origPal = snapshot.palette();
-            this.resolvedOriginalPalette = new BlockState[origPal.size()];
-            for (int i = 0; i < origPal.size(); i++) {
-                resolvedOriginalPalette[i] = WorldSchematicEngine.resolveBlockState(
+            int palSize = origPal.size();
+            this.resolvedOriginalPalette = new BlockState[palSize];
+            boolean[] paletteSupport = new boolean[palSize];
+            for (int i = 0; i < palSize; i++) {
+                BlockState st = WorldSchematicEngine.resolveBlockState(
                         level, origPal.get(i), snapshot.dataVersion(), MirrorMode.NONE, RotationStep.NONE, null);
+                resolvedOriginalPalette[i] = st;
+                paletteSupport[i] = WorldSchematicEngine.isSupportDependentPalette(st);
             }
 
-            BlockPos.MutableBlockPos cursorPos = new BlockPos.MutableBlockPos();
-            for (int y = 0; y < snapshot.sizeY(); y++) {
-                for (int z = 0; z < snapshot.sizeZ(); z++) {
-                    for (int x = 0; x < snapshot.sizeX(); x++) {
-                        int idx = snapshot.indexOf(x, y, z);
-                        if (!snapshot.wasPlacedAt(idx)) {
-                            continue;
-                        }
-                        int pIdx = snapshot.originalBlockIndices()[idx];
-                        cursorPos.set(origin.getX() + x, origin.getY() + y, origin.getZ() + z);
-                        BlockState restoreState = resolvedOriginalPalette[pIdx];
-                        if (WorldSchematicEngine.isSupportDependent(restoreState, level, cursorPos)) {
-                            pass2Support.add(new int[]{x, y, z, pIdx});
-                        } else {
-                            pass1Solid.add(new int[]{x, y, z, pIdx});
+            this.pass1Solid = new VoxelOpList(Math.max(256, recapturedState.nonAirBlockCount() + 256));
+            this.pass2Support = new VoxelOpList(256);
+
+            int minSectionY = level.getMinSectionY();
+            int maxSectionY = level.getMaxSectionY();
+            int startSec = Math.max(minSectionY, oy >> 4);
+            int endSec = Math.min(maxSectionY, maxY >> 4);
+            int[] origIndices = snapshot.originalBlockIndices();
+
+            for (int cx = minCx; cx <= maxCx; cx++) {
+                int xStart = Math.max(ox, cx << 4);
+                int xEnd = Math.min(maxX, (cx << 4) + 15);
+                for (int cz = minCz; cz <= maxCz; cz++) {
+                    int zStart = Math.max(oz, cz << 4);
+                    int zEnd = Math.min(maxZ, (cz << 4) + 15);
+                    LevelChunk chunk = level.getChunk(cx, cz);
+
+                    for (int secY = startSec; secY <= endSec; secY++) {
+                        LevelChunkSection section = chunk.getSection(secY - minSectionY);
+                        boolean secAir = section.hasOnlyAir();
+                        int yStart = Math.max(oy, secY << 4);
+                        int yEnd = Math.min(maxY, (secY << 4) + 15);
+                        for (int wy = yStart; wy <= yEnd; wy++) {
+                            int ly = wy & 15;
+                            int ry = wy - oy;
+                            int yBase = ry * snapshot.sizeZ();
+                            for (int wz = zStart; wz <= zEnd; wz++) {
+                                int lz = wz & 15;
+                                int rz = wz - oz;
+                                int rowBase = (yBase + rz) * snapshot.sizeX();
+                                for (int wx = xStart; wx <= xEnd; wx++) {
+                                    int rx = wx - ox;
+                                    int idx = rowBase + rx;
+                                    if (!snapshot.wasPlacedAt(idx)) {
+                                        continue;
+                                    }
+                                    int pIdx = origIndices[idx];
+                                    BlockState restoreState = resolvedOriginalPalette[pIdx];
+                                    BlockState liveState = secAir
+                                            ? Blocks.AIR.defaultBlockState()
+                                            : section.getBlockState(wx & 15, ly, lz);
+                                    if (liveState == restoreState && !liveState.hasBlockEntity()) {
+                                        continue;
+                                    }
+                                    if (paletteSupport[pIdx]) {
+                                        pass2Support.add(rx, ry, rz, pIdx);
+                                    } else {
+                                        pass1Solid.add(rx, ry, rz, pIdx);
+                                    }
+                                }
+                            }
                         }
                     }
                 }

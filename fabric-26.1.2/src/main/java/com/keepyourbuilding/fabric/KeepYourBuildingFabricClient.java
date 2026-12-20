@@ -64,7 +64,8 @@ public final class KeepYourBuildingFabricClient implements ClientModInitializer 
             PoseStack poseStack = ctx.poseStack();
             if (poseStack == null) return;
             MultiBufferSource.BufferSource buf = ctx.bufferSource();
-            KybWorldRenderer.renderWorld(poseStack, buf, ctx.levelState().cameraRenderState.pos);
+            var camState = ctx.levelState().cameraRenderState;
+            KybWorldRenderer.renderWorld(poseStack, buf, camState.pos, camState.cullFrustum);
         });
 
         HudElementRegistry.addLast(KybCommon.id("hud"), (graphics, tickCounter) -> KybWorldRenderer.renderHud(graphics));
