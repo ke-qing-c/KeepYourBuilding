@@ -7,14 +7,33 @@ base {
 }
 
 java {
-    sourceCompatibility = JavaVersion.VERSION_25
-    targetCompatibility = JavaVersion.VERSION_25
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(25)
+    }
 }
 
 sourceSets {
     main {
         java.srcDir rootProject.file('shared-26.1.2/src/main/java')
         resources.srcDir rootProject.file('shared-26.1.2/src/main/resources')
+    }
+}
+
+loom {
+    runs {
+        client {
+            client()
+            configName = "Fabric 26.1.2 Client"
+            runDir = "run/client"
+            ideConfigGenerated = true
+        }
+        server {
+            server()
+            configName = "Fabric 26.1.2 Server"
+            runDir = "run/server"
+            programArgs "--nogui"
+            ideConfigGenerated = true
+        }
     }
 }
 
