@@ -1,5 +1,6 @@
 package com.keepyourbuilding.neoforge;
 
+import com.keepyourbuilding.KybClientBridge;
 import com.keepyourbuilding.KybCommon;
 import com.keepyourbuilding.client.KybClientNetwork;
 import com.keepyourbuilding.client.KybClientState;
@@ -11,27 +12,27 @@ import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
+import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.IEventBus;
+import net.neoforged.fml.common.Mod;
 import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.event.InputEvent;
 import net.neoforged.neoforge.client.event.RegisterKeyMappingsEvent;
 import net.neoforged.neoforge.client.event.RenderGuiEvent;
 import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
-import net.neoforged.neoforge.client.network.ClientPacketDistributor;
 import net.neoforged.neoforge.common.NeoForge;
+import net.neoforged.neoforge.network.PacketDistributor;
 import org.lwjgl.glfw.GLFW;
 
+@Mod(value = KybCommon.MOD_ID, dist = Dist.CLIENT)
 public final class KeepYourBuildingNeoForgeClient {
-    private static final KeyMapping.Category KEY_CATEGORY = new KeyMapping.Category(KybCommon.id("keepyourbuilding"));
     private static KeyMapping openMenuKey;
     private static KeyMapping rotateKey;
     private static KeyMapping mirrorKey;
 
-    private KeepYourBuildingNeoForgeClient() {
-    }
-
-    public static void register(IEventBus modEventBus) {
+    public KeepYourBuildingNeoForgeClient(IEventBus modEventBus) {
+        KybCommon.registerClientBridge(new NeoForgeClientBridge());
         KybClientState.ensureInitialized();
         modEventBus.addListener(KeepYourBuildingNeoForgeClient::onRegisterKeys);
 
@@ -46,13 +47,15 @@ public final class KeepYourBuildingNeoForgeClient {
     }
 
     private static void onRegisterKeys(RegisterKeyMappingsEvent event) {
-        event.registerCategory(KEY_CATEGORY);
         openMenuKey = new KeyMapping(
-                "key.keepyourbuilding.open_menu", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_K, KEY_CATEGORY);
+                "key.keepyourbuilding.open_menu", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_K,
+                "key.categories.keepyourbuilding");
         rotateKey = new KeyMapping(
-                "key.keepyourbuilding.rotate_preview", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_RIGHT_BRACKET, KEY_CATEGORY);
+                "key.keepyourbuilding.rotate_preview", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_RIGHT_BRACKET,
+                "key.categories.keepyourbuilding");
         mirrorKey = new KeyMapping(
-                "key.keepyourbuilding.mirror_preview", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_LEFT_BRACKET, KEY_CATEGORY);
+                "key.keepyourbuilding.mirror_preview", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_LEFT_BRACKET,
+                "key.categories.keepyourbuilding");
         event.register(openMenuKey);
         event.register(rotateKey);
         event.register(mirrorKey);
@@ -72,13 +75,15 @@ public final class KeepYourBuildingNeoForgeClient {
         }
     }
 
-    private static void onRenderLevel(RenderLevelStageEvent.AfterTranslucentBlocks event) {
-        var camState = event.getLevelRenderState().cameraRenderState;
+    private static void onRenderLevel(RenderLevelStageEvent event) {
+        if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_TRANSLUCENT_BLOCKS) {
+            return;
+        }
         KybWorldRenderer.renderWorld(
                 event.getPoseStack(),
                 Minecraft.getInstance().renderBuffers().bufferSource(),
-                camState.pos,
-                camState.cullFrustum
+                event.getCamera(),
+                event.getFrustum()
         );
     }
 
@@ -90,10 +95,6 @@ public final class KeepYourBuildingNeoForgeClient {
         if (KybClientState.onMouseScroll(event.getScrollDeltaY())) {
             event.setCanceled(true);
         }
-    }
-
-    public static void sendToServer(CustomPacketPayload payload) {
-        ClientPacketDistributor.sendToServer(payload);
     }
 
     public static void onWandLeftClick(BlockPos pos) {
@@ -122,5 +123,47 @@ public final class KeepYourBuildingNeoForgeClient {
 
     public static void onOperationResult(KybPayloads.S2COperationResultPayload payload) {
         KybClientNetwork.handleOperationResult(payload);
+    }
+
+    private static final class NeoForgeClientBridge implements KybClientBridge {
+        @Override
+        public void sendToServer(CustomPacketPayload payload) {
+            PacketDistributor.sendToServer(payload);
+        }
+
+        @Override
+        public void openMainScreen() {
+            KeepYourBuildingNeoForgeClient.openMainScreen();
+        }
+
+        @Override
+        public void onWandLeftClick(BlockPos pos) {
+            KeepYourBuildingNeoForgeClient.onWandLeftClick(pos);
+        }
+
+        @Override
+        public void onWandRightClick(BlockPos clickedPos, net.minecraft.core.Direction face) {
+            KeepYourBuildingNeoForgeClient.onWandRightClick(clickedPos, face);
+        }
+
+        @Override
+        public void onCredentialIssued(KybPayloads.S2CCredentialIssuedPayload payload) {
+            KeepYourBuildingNeoForgeClient.onCredentialIssued(payload);
+        }
+
+        @Override
+        public void onCredentialStatusList(KybPayloads.S2CCredentialStatusListPayload payload) {
+            KeepYourBuildingNeoForgeClient.onCredentialStatusList(payload);
+        }
+
+        @Override
+        public void onPreviewChunk(KybPayloads.S2CPreviewChunkPayload payload) {
+            KeepYourBuildingNeoForgeClient.onPreviewChunk(payload);
+        }
+
+        @Override
+        public void onOperationResult(KybPayloads.S2COperationResultPayload payload) {
+            KeepYourBuildingNeoForgeClient.onOperationResult(payload);
+        }
     }
 }

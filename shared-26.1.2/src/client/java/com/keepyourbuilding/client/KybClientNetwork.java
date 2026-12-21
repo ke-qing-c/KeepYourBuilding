@@ -31,21 +31,21 @@ public final class KybClientNetwork {
                         s.credential().signature
                 ))
                 .toList();
-        KybCommon.platform().sendToServer(new KybPayloads.C2SQueryCredentialsPayload(entries));
+        KybCommon.client().sendToServer(new KybPayloads.C2SQueryCredentialsPayload(entries));
     }
 
     public static void requestSaveSelection(String name, BlockPos pos1, BlockPos pos2) {
-        KybCommon.platform().sendToServer(new KybPayloads.C2SSaveSchematicPayload(name, pos1, pos2));
+        KybCommon.client().sendToServer(new KybPayloads.C2SSaveSchematicPayload(name, pos1, pos2));
     }
 
     public static void requestPreview(ClientCredential cred) {
-        KybCommon.platform().sendToServer(new KybPayloads.C2SRequestPreviewPayload(
+        KybCommon.client().sendToServer(new KybPayloads.C2SRequestPreviewPayload(
                 cred.schematicId, cred.token, cred.signature
         ));
     }
 
     public static void requestPlace(ClientCredential cred, KybClientState.ActivePreview preview) {
-        KybCommon.platform().sendToServer(new KybPayloads.C2SPlaceSchematicPayload(
+        KybCommon.client().sendToServer(new KybPayloads.C2SPlaceSchematicPayload(
                 cred.schematicId,
                 cred.token,
                 cred.signature,
@@ -57,7 +57,7 @@ public final class KybClientNetwork {
     }
 
     public static void requestUndo(ClientCredential cred) {
-        KybCommon.platform().sendToServer(new KybPayloads.C2SUndoPlacementPayload(
+        KybCommon.client().sendToServer(new KybPayloads.C2SUndoPlacementPayload(
                 cred.schematicId, cred.token, cred.signature
         ));
     }

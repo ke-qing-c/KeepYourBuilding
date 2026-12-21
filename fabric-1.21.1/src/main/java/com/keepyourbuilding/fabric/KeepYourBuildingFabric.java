@@ -86,7 +86,7 @@ public final class KeepYourBuildingFabric implements ModInitializer {
         AttackBlockCallback.EVENT.register((player, world, hand, pos, direction) -> {
             if (player.getItemInHand(hand).is(BUILDING_WAND)) {
                 if (world.isClientSide && KybCommon.platform().isClientEnvironment()) {
-                    KybCommon.platform().onWandLeftClickClient(pos);
+                    KybCommon.client().onWandLeftClick(pos);
                 }
                 return InteractionResult.FAIL;
             }
@@ -119,13 +119,6 @@ public final class KeepYourBuildingFabric implements ModInitializer {
         }
 
         @Override
-        public void sendToServer(CustomPacketPayload payload) {
-            if (isClientEnvironment()) {
-                KeepYourBuildingFabricClient.sendToServer(payload);
-            }
-        }
-
-        @Override
         public void sendToPlayer(ServerPlayer player, CustomPacketPayload payload) {
             ServerPlayNetworking.send(player, payload);
         }
@@ -133,27 +126,6 @@ public final class KeepYourBuildingFabric implements ModInitializer {
         @Override
         public boolean isClientEnvironment() {
             return FabricLoader.getInstance().getEnvironmentType() == EnvType.CLIENT;
-        }
-
-        @Override
-        public void openMainScreenClient() {
-            if (isClientEnvironment()) {
-                KeepYourBuildingFabricClient.openMainScreen();
-            }
-        }
-
-        @Override
-        public void onWandLeftClickClient(net.minecraft.core.BlockPos pos) {
-            if (isClientEnvironment()) {
-                KeepYourBuildingFabricClient.onWandLeftClick(pos);
-            }
-        }
-
-        @Override
-        public void onWandRightClickClient(net.minecraft.core.BlockPos clickedPos, net.minecraft.core.Direction face) {
-            if (isClientEnvironment()) {
-                KeepYourBuildingFabricClient.onWandRightClick(clickedPos, face);
-            }
         }
     }
 }

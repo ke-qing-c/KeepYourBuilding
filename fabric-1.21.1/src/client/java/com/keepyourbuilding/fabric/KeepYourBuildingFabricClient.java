@@ -1,5 +1,7 @@
 package com.keepyourbuilding.fabric;
 
+import com.keepyourbuilding.KybClientBridge;
+import com.keepyourbuilding.KybCommon;
 import com.keepyourbuilding.client.KybClientNetwork;
 import com.keepyourbuilding.client.KybClientState;
 import com.keepyourbuilding.client.KybMainScreen;
@@ -27,6 +29,7 @@ public final class KeepYourBuildingFabricClient implements ClientModInitializer 
 
     @Override
     public void onInitializeClient() {
+        KybCommon.registerClientBridge(new FabricClientBridge());
         KybClientState.ensureInitialized();
 
         openMenuKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
@@ -94,5 +97,47 @@ public final class KeepYourBuildingFabricClient implements ClientModInitializer 
 
     public static void onWandRightClick(net.minecraft.core.BlockPos pos, net.minecraft.core.Direction face) {
         KybClientState.onWandRightClickBlock(pos, face);
+    }
+
+    private static final class FabricClientBridge implements KybClientBridge {
+        @Override
+        public void sendToServer(CustomPacketPayload payload) {
+            KeepYourBuildingFabricClient.sendToServer(payload);
+        }
+
+        @Override
+        public void openMainScreen() {
+            KeepYourBuildingFabricClient.openMainScreen();
+        }
+
+        @Override
+        public void onWandLeftClick(net.minecraft.core.BlockPos pos) {
+            KeepYourBuildingFabricClient.onWandLeftClick(pos);
+        }
+
+        @Override
+        public void onWandRightClick(net.minecraft.core.BlockPos clickedPos, net.minecraft.core.Direction face) {
+            KeepYourBuildingFabricClient.onWandRightClick(clickedPos, face);
+        }
+
+        @Override
+        public void onCredentialIssued(KybPayloads.S2CCredentialIssuedPayload payload) {
+            KybClientNetwork.handleCredentialIssued(payload);
+        }
+
+        @Override
+        public void onCredentialStatusList(KybPayloads.S2CCredentialStatusListPayload payload) {
+            KybClientNetwork.handleCredentialStatusList(payload);
+        }
+
+        @Override
+        public void onPreviewChunk(KybPayloads.S2CPreviewChunkPayload payload) {
+            KybClientNetwork.handlePreviewChunk(payload);
+        }
+
+        @Override
+        public void onOperationResult(KybPayloads.S2COperationResultPayload payload) {
+            KybClientNetwork.handleOperationResult(payload);
+        }
     }
 }

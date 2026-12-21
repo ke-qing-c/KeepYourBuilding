@@ -54,10 +54,6 @@ public final class KeepYourBuildingNeoForge {
         });
         NeoForge.EVENT_BUS.addListener((RegisterCommandsEvent e) -> KybCommands.register(e.getDispatcher()));
         NeoForge.EVENT_BUS.addListener(this::onLeftClickBlock);
-
-        if (FMLEnvironment.getDist().isClient()) {
-            KeepYourBuildingNeoForgeClient.register(modEventBus);
-        }
     }
 
     private void onBuildCreativeTab(BuildCreativeModeTabContentsEvent event) {
@@ -100,29 +96,18 @@ public final class KeepYourBuildingNeoForge {
                     }
                 }));
 
-        registrar.playToClient(KybPayloads.S2CCredentialIssuedPayload.TYPE, KybPayloads.S2CCredentialIssuedPayload.STREAM_CODEC,
-                (payload, ctx) -> {
-                    if (FMLEnvironment.getDist().isClient()) KeepYourBuildingNeoForgeClient.onCredentialIssued(payload);
-                });
-        registrar.playToClient(KybPayloads.S2CCredentialStatusListPayload.TYPE, KybPayloads.S2CCredentialStatusListPayload.STREAM_CODEC,
-                (payload, ctx) -> {
-                    if (FMLEnvironment.getDist().isClient()) KeepYourBuildingNeoForgeClient.onCredentialStatusList(payload);
-                });
-        registrar.playToClient(KybPayloads.S2CPreviewChunkPayload.TYPE, KybPayloads.S2CPreviewChunkPayload.STREAM_CODEC,
-                (payload, ctx) -> {
-                    if (FMLEnvironment.getDist().isClient()) KeepYourBuildingNeoForgeClient.onPreviewChunk(payload);
-                });
-        registrar.playToClient(KybPayloads.S2COperationResultPayload.TYPE, KybPayloads.S2COperationResultPayload.STREAM_CODEC,
-                (payload, ctx) -> {
-                    if (FMLEnvironment.getDist().isClient()) KeepYourBuildingNeoForgeClient.onOperationResult(payload);
-                });
+        // Register S2C payload codecs only; client handlers are bound in @Mod(dist = Dist.CLIENT) via RegisterClientPayloadHandlersEvent
+        registrar.playToClient(KybPayloads.S2CCredentialIssuedPayload.TYPE, KybPayloads.S2CCredentialIssuedPayload.STREAM_CODEC);
+        registrar.playToClient(KybPayloads.S2CCredentialStatusListPayload.TYPE, KybPayloads.S2CCredentialStatusListPayload.STREAM_CODEC);
+        registrar.playToClient(KybPayloads.S2CPreviewChunkPayload.TYPE, KybPayloads.S2CPreviewChunkPayload.STREAM_CODEC);
+        registrar.playToClient(KybPayloads.S2COperationResultPayload.TYPE, KybPayloads.S2COperationResultPayload.STREAM_CODEC);
     }
 
     private void onLeftClickBlock(PlayerInteractEvent.LeftClickBlock event) {
         if (event.getItemStack().is(BUILDING_WAND.get())) {
             event.setCanceled(true);
             if (event.getLevel().isClientSide() && FMLEnvironment.getDist().isClient()) {
-                KeepYourBuildingNeoForgeClient.onWandLeftClick(event.getPos());
+                KybCommon.client().onWandLeftClick(event.getPos());
             }
         }
     }
@@ -144,13 +129,6 @@ public final class KeepYourBuildingNeoForge {
         }
 
         @Override
-        public void sendToServer(CustomPacketPayload payload) {
-            if (isClientEnvironment()) {
-                KeepYourBuildingNeoForgeClient.sendToServer(payload);
-            }
-        }
-
-        @Override
         public void sendToPlayer(ServerPlayer player, CustomPacketPayload payload) {
             PacketDistributor.sendToPlayer(player, payload);
         }
@@ -158,27 +136,6 @@ public final class KeepYourBuildingNeoForge {
         @Override
         public boolean isClientEnvironment() {
             return FMLEnvironment.getDist().isClient();
-        }
-
-        @Override
-        public void openMainScreenClient() {
-            if (isClientEnvironment()) {
-                KeepYourBuildingNeoForgeClient.openMainScreen();
-            }
-        }
-
-        @Override
-        public void onWandLeftClickClient(net.minecraft.core.BlockPos pos) {
-            if (isClientEnvironment()) {
-                KeepYourBuildingNeoForgeClient.onWandLeftClick(pos);
-            }
-        }
-
-        @Override
-        public void onWandRightClickClient(net.minecraft.core.BlockPos clickedPos, net.minecraft.core.Direction face) {
-            if (isClientEnvironment()) {
-                KeepYourBuildingNeoForgeClient.onWandRightClick(clickedPos, face);
-            }
         }
     }
 }

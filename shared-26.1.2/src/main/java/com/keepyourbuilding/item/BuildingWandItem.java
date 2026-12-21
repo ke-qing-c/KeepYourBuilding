@@ -32,7 +32,7 @@ public class BuildingWandItem extends Item {
     public InteractionResult use(Level level, Player player, InteractionHand hand) {
         if (player.isShiftKeyDown()) {
             if (level.isClientSide() && KybCommon.platform().isClientEnvironment()) {
-                KybCommon.platform().openMainScreenClient();
+                KybCommon.client().openMainScreen();
             }
             return InteractionResult.SUCCESS;
         }
@@ -48,12 +48,12 @@ public class BuildingWandItem extends Item {
         Level level = context.getLevel();
         if (player.isShiftKeyDown()) {
             if (level.isClientSide() && KybCommon.platform().isClientEnvironment()) {
-                KybCommon.platform().openMainScreenClient();
+                KybCommon.client().openMainScreen();
             }
             return InteractionResult.SUCCESS;
         }
         if (level.isClientSide() && KybCommon.platform().isClientEnvironment()) {
-            KybCommon.platform().onWandRightClickClient(context.getClickedPos(), context.getClickedFace());
+            KybCommon.client().onWandRightClick(context.getClickedPos(), context.getClickedFace());
         }
         return InteractionResult.SUCCESS;
     }

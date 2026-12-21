@@ -18,6 +18,11 @@ sourceSets {
         java.srcDir rootProject.file('shared-26.1.2/src/main/java')
         resources.srcDir rootProject.file('shared-26.1.2/src/main/resources')
     }
+    client {
+        java.srcDir rootProject.file('shared-26.1.2/src/client/java')
+        compileClasspath += main.compileClasspath + main.output
+        runtimeClasspath += main.runtimeClasspath + main.output
+    }
     gametest {
         java.srcDir rootProject.file('shared-26.1.2/src/gametest/java')
         resources.srcDir rootProject.file('shared-26.1.2/src/gametest/resources')
@@ -32,6 +37,7 @@ neoForge {
     mods {
         "${mod_id}" {
             sourceSet sourceSets.main
+            sourceSet sourceSets.client
             sourceSet project(':core').sourceSets.main
         }
         keepyourbuilding_gametest {
@@ -43,6 +49,7 @@ neoForge {
         client {
             client()
             gameDirectory = project.file('run/client')
+            sourceSet = sourceSets.client
             loadedMods = [mods.keepyourbuilding]
         }
         server {
@@ -94,7 +101,8 @@ processResources {
 }
 
 jar {
-    dependsOn ':core:classes'
+    dependsOn ':core:classes', 'clientClasses'
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    from(sourceSets.client.output)
     from(project(':core').sourceSets.main.output)
 }

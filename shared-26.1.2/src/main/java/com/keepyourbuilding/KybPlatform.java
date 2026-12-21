@@ -14,15 +14,7 @@ public interface KybPlatform {
 
     Item getBuildingWandItem();
 
-    void sendToServer(CustomPacketPayload payload);
-
     void sendToPlayer(ServerPlayer player, CustomPacketPayload payload);
 
     boolean isClientEnvironment();
-
-    void openMainScreenClient();
-
-    void onWandLeftClickClient(net.minecraft.core.BlockPos pos);
-
-    void onWandRightClickClient(net.minecraft.core.BlockPos clickedPos, net.minecraft.core.Direction face);
 }

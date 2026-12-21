@@ -37,6 +37,45 @@ public final class SchematicTransform {
         };
     }
 
+    /**
+     * Allocation-free inverse mapping from transformed output voxel coordinates back to the
+     * source schematic flat block index {@code (ty * srcSizeZ + sz) * srcSizeX + sx}.
+     */
+    public static int inverseTransformBlockIndex(
+            int tx, int ty, int tz,
+            int srcSizeX, int srcSizeZ,
+            MirrorMode mirror,
+            RotationStep rotation
+    ) {
+        int mx;
+        int mz;
+        switch (rotation) {
+            case NONE -> {
+                mx = tx;
+                mz = tz;
+            }
+            case CW_90 -> {
+                mx = tz;
+                mz = srcSizeZ - 1 - tx;
+            }
+            case CW_180 -> {
+                mx = srcSizeX - 1 - tx;
+                mz = srcSizeZ - 1 - tz;
+            }
+            case CW_270 -> {
+                mx = srcSizeX - 1 - tz;
+                mz = tx;
+            }
+            default -> {
+                mx = tx;
+                mz = tz;
+            }
+        }
+        int sx = (mirror == MirrorMode.FRONT_BACK) ? (srcSizeX - 1 - mx) : mx;
+        int sz = (mirror == MirrorMode.LEFT_RIGHT) ? (srcSizeZ - 1 - mz) : mz;
+        return (ty * srcSizeZ + sz) * srcSizeX + sx;
+    }
+
     public static DoubleVec3 transformEntityPos(
             double x, double y, double z,
             int sizeX, int sizeZ,

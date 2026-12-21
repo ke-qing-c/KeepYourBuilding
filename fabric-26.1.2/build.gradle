@@ -12,10 +12,17 @@ java {
     }
 }
 
+loom {
+    splitEnvironmentSourceSets()
+}
+
 sourceSets {
     main {
         java.srcDir rootProject.file('shared-26.1.2/src/main/java')
         resources.srcDir rootProject.file('shared-26.1.2/src/main/resources')
+    }
+    client {
+        java.srcDir rootProject.file('shared-26.1.2/src/client/java')
     }
     gametest {
         java.srcDir rootProject.file('shared-26.1.2/src/gametest/java')
@@ -26,17 +33,26 @@ sourceSets {
 }
 
 loom {
+    mods {
+        "${mod_id}" {
+            sourceSet sourceSets.main
+            sourceSet sourceSets.client
+        }
+    }
+
     runs {
         client {
             client()
             configName = "Fabric 26.1.2 Client"
             runDir = "run/client"
+            source sourceSets.client
             ideConfigGenerated = true
         }
         server {
             server()
             configName = "Fabric 26.1.2 Server"
             runDir = "run/server"
+            source sourceSets.main
             programArgs "--nogui"
             ideConfigGenerated = true
         }

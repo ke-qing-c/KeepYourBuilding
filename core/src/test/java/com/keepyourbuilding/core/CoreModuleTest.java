@@ -108,6 +108,27 @@ class CoreModuleTest {
     }
 
     @Test
+    void inverseTransformBlockIndexMatchesForwardTransform() {
+        int sx = 7, sy = 4, sz = 11;
+        for (MirrorMode mirror : MirrorMode.values()) {
+            for (RotationStep rot : RotationStep.values()) {
+                for (int y = 0; y < sy; y++) {
+                    for (int z = 0; z < sz; z++) {
+                        for (int x = 0; x < sx; x++) {
+                            int expectedSrcIdx = (y * sz + z) * sx + x;
+                            SchematicTransform.IntVec3 b = SchematicTransform.transformBlock(x, y, z, sx, sz, mirror, rot);
+                            int recoveredIdx = SchematicTransform.inverseTransformBlockIndex(
+                                    b.x(), b.y(), b.z(), sx, sz, mirror, rot);
+                            assertEquals(expectedSrcIdx, recoveredIdx,
+                                    "Inverse mismatch for mirror=" + mirror + " rot=" + rot + " pos=" + x + "," + y + "," + z);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     void undoSnapshotCodecRoundTripWithPlacedMask() throws IOException {
         int vol = 3 * 2 * 4;
         int[] indices = new int[vol];

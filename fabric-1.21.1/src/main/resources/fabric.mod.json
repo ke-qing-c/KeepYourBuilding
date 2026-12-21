@@ -19,7 +19,10 @@
     ]
   },
   "mixins": [
-    "keepyourbuilding.mixins.json"
+    {
+      "config": "keepyourbuilding.client.mixins.json",
+      "environment": "client"
+    }
   ],
   "depends": {
     "fabricloader": ">=${fabric_loader_version}",

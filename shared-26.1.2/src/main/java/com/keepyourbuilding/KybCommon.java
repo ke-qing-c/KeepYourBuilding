@@ -10,6 +10,7 @@ public final class KybCommon {
     public static final Logger LOGGER = LoggerFactory.getLogger(KybConstants.MOD_NAME);
 
     private static KybPlatform platform;
+    private static volatile KybClientBridge clientBridge = KybClientBridge.NOOP;
 
     private KybCommon() {
     }
@@ -23,6 +24,14 @@ public final class KybCommon {
             throw new IllegalStateException("KybPlatform has not been initialized yet");
         }
         return platform;
+    }
+
+    public static void registerClientBridge(KybClientBridge bridge) {
+        clientBridge = bridge == null ? KybClientBridge.NOOP : bridge;
+    }
+
+    public static KybClientBridge client() {
+        return clientBridge;
     }
 
     public static Identifier id(String path) {

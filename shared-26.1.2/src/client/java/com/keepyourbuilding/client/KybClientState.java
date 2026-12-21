@@ -15,11 +15,13 @@ import com.keepyourbuilding.server.WorldSchematicEngine;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.renderer.block.BlockStateModelSet;
+import net.minecraft.client.renderer.block.dispatch.BlockStateModel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
-import net.minecraft.resources.ResourceLocation;
+import net.minecraft.resources.Identifier;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
@@ -59,15 +61,22 @@ public final class KybClientState {
     private static ActivePreview activePreview;
 
     /**
-     * Compact 16x16x16 spatial bucket for fast per-section frustum & distance culling with zero boxed per-block records.
+     * Compact 16x16x16 spatial bucket with pre-resolved BlockStateModels for zero-lookup, frustum-culled rendering.
      */
     public static final class PreviewSection {
         public final int minX, minY, minZ;
         public final int maxX, maxY, maxZ;
         public final int[] packedCoords;
         public final BlockState[] states;
+        public final BlockStateModel[] models;
 
-        PreviewSection(int minX, int minY, int minZ, int maxX, int maxY, int maxZ, int[] packedCoords, BlockState[] states) {
+        PreviewSection(
+                int minX, int minY, int minZ,
+                int maxX, int maxY, int maxZ,
+                int[] packedCoords,
+                BlockState[] states,
+                BlockStateModel[] models
+        ) {
             this.minX = minX;
             this.minY = minY;
             this.minZ = minZ;
@@ -76,6 +85,7 @@ public final class KybClientState {
             this.maxZ = maxZ;
             this.packedCoords = packedCoords;
             this.states = states;
+            this.models = models;
         }
 
         public static int pack(int x, int y, int z) {
@@ -96,11 +106,12 @@ public final class KybClientState {
         public MirrorMode mirror = MirrorMode.NONE;
         public boolean ignoreAir = false;
 
-        private BlockState[] transformedGrid;
+        private BlockState[] resolvedPalette;
         private int outSizeX;
         private int outSizeY;
         private int outSizeZ;
         private List<PreviewSection> sections = List.of();
+        private BlockStateModelSet builtForModelSet;
         private boolean cacheDirty = true;
 
         public ActivePreview(String schematicId, String name, SchematicData data, BlockPos origin) {
@@ -114,8 +125,10 @@ public final class KybClientState {
             this.cacheDirty = true;
         }
 
-        public void ensureBuilt(int maxRenderBlocks) {
-            if (!cacheDirty) return;
+        public void ensureBuilt(int maxRenderBlocks, BlockStateModelSet modelSet) {
+            if (!cacheDirty && builtForModelSet == modelSet) return;
+            this.builtForModelSet = modelSet;
+
             SchematicTransform.IntVec3 tSize = SchematicTransform.transformedSize(
                     data.sizeX(), data.sizeY(), data.sizeZ(), rotation);
             this.outSizeX = tSize.x();
@@ -123,48 +136,33 @@ public final class KybClientState {
             this.outSizeZ = tSize.z();
 
             List<BlockStateEntry> pal = data.palette();
-            BlockState[] resolvedPal = new BlockState[pal.size()];
-            boolean[] isOpaquePal = new boolean[pal.size()];
-            boolean[] isAirPal = new boolean[pal.size()];
-            for (int i = 0; i < pal.size(); i++) {
+            int palSize = pal.size();
+            BlockState[] resolvedPal = new BlockState[palSize];
+            BlockStateModel[] resolvedModels = new BlockStateModel[palSize];
+            boolean[] isOpaquePal = new boolean[palSize];
+            boolean[] isAirPal = new boolean[palSize];
+            for (int i = 0; i < palSize; i++) {
                 BlockState st = WorldSchematicEngine.resolveBlockStateClient(pal.get(i), mirror, rotation);
                 resolvedPal[i] = st;
                 isAirPal[i] = st.isAir();
-                isOpaquePal[i] = !isAirPal[i] && st.canOcclude();
-            }
-
-            int vol = outSizeX * outSizeY * outSizeZ;
-            BlockState[] grid = new BlockState[vol];
-            byte[] opaqueFlags = new byte[vol];
-            int srcSizeX = data.sizeX(), srcSizeY = data.sizeY(), srcSizeZ = data.sizeZ();
-            int[] srcIndices = data.blockIndices();
-            for (int y = 0; y < srcSizeY; y++) {
-                int srcYBase = y * srcSizeZ;
-                int dstYBase = y * outSizeZ;
-                for (int z = 0; z < srcSizeZ; z++) {
-                    int srcRow = (srcYBase + z) * srcSizeX;
-                    for (int x = 0; x < srcSizeX; x++) {
-                        int pIdx = srcIndices[srcRow + x];
-                        if (isAirPal[pIdx]) continue;
-                        SchematicTransform.IntVec3 t = SchematicTransform.transformBlock(
-                                x, y, z, srcSizeX, srcSizeZ, mirror, rotation);
-                        int dstIdx = (dstYBase + t.z()) * outSizeX + t.x();
-                        grid[dstIdx] = resolvedPal[pIdx];
-                        if (isOpaquePal[pIdx]) {
-                            opaqueFlags[dstIdx] = 1;
-                        }
-                    }
+                if (!isAirPal[i]) {
+                    isOpaquePal[i] = st.canOcclude();
+                    resolvedModels[i] = modelSet.get(st);
                 }
             }
-            this.transformedGrid = grid;
+            this.resolvedPalette = resolvedPal;
 
-            // Build 16x16x16 spatial sections with interior opaque occlusion culling
+            int srcSizeX = data.sizeX(), srcSizeZ = data.sizeZ();
+            int srcYStride = srcSizeZ * srcSizeX;
+            int[] srcIndices = data.blockIndices();
+
+            // Build 16x16x16 spatial sections directly via inverse-transform lookup (zero full-volume temp/retained grids!)
             List<PreviewSection> builtSections = new ArrayList<>();
             int[] secCoords = new int[4096];
             BlockState[] secStates = new BlockState[4096];
+            BlockStateModel[] secModels = new BlockStateModel[4096];
             int totalAdded = 0;
 
-            int yStride = outSizeZ * outSizeX;
             outer:
             for (int sy0 = 0; sy0 < outSizeY; sy0 += 16) {
                 int sy1 = Math.min(outSizeY, sy0 + 16);
@@ -177,26 +175,26 @@ public final class KybClientState {
                         int maxX = sx0, maxY = sy0, maxZ = sz0;
 
                         for (int y = sy0; y < sy1; y++) {
-                            int yOff = y * yStride;
                             boolean yInner = y > 0 && y < outSizeY - 1;
                             for (int z = sz0; z < sz1; z++) {
-                                int rowOff = yOff + z * outSizeX;
                                 boolean zInner = z > 0 && z < outSizeZ - 1;
                                 for (int x = sx0; x < sx1; x++) {
-                                    int idx = rowOff + x;
-                                    BlockState st = grid[idx];
-                                    if (st == null) continue;
+                                    int srcIdx = SchematicTransform.inverseTransformBlockIndex(
+                                            x, y, z, srcSizeX, srcSizeZ, mirror, rotation);
+                                    int pIdx = srcIndices[srcIdx];
+                                    if (isAirPal[pIdx]) continue;
                                     if (yInner && zInner && x > 0 && x < outSizeX - 1
-                                            && opaqueFlags[idx + 1] != 0
-                                            && opaqueFlags[idx - 1] != 0
-                                            && opaqueFlags[idx + outSizeX] != 0
-                                            && opaqueFlags[idx - outSizeX] != 0
-                                            && opaqueFlags[idx + yStride] != 0
-                                            && opaqueFlags[idx - yStride] != 0) {
+                                            && isOpaquePal[srcIndices[srcIdx + srcYStride]]
+                                            && isOpaquePal[srcIndices[srcIdx - srcYStride]]
+                                            && isOpaquePal[srcIndices[SchematicTransform.inverseTransformBlockIndex(x + 1, y, z, srcSizeX, srcSizeZ, mirror, rotation)]]
+                                            && isOpaquePal[srcIndices[SchematicTransform.inverseTransformBlockIndex(x - 1, y, z, srcSizeX, srcSizeZ, mirror, rotation)]]
+                                            && isOpaquePal[srcIndices[SchematicTransform.inverseTransformBlockIndex(x, y, z + 1, srcSizeX, srcSizeZ, mirror, rotation)]]
+                                            && isOpaquePal[srcIndices[SchematicTransform.inverseTransformBlockIndex(x, y, z - 1, srcSizeX, srcSizeZ, mirror, rotation)]]) {
                                         continue;
                                     }
                                     secCoords[count] = PreviewSection.pack(x, y, z);
-                                    secStates[count] = st;
+                                    secStates[count] = resolvedPal[pIdx];
+                                    secModels[count] = resolvedModels[pIdx];
                                     count++;
                                     if (x < minX) minX = x;
                                     if (y < minY) minY = y;
@@ -211,7 +209,8 @@ public final class KybClientState {
                                             builtSections.add(new PreviewSection(
                                                     minX, minY, minZ, maxX, maxY, maxZ,
                                                     Arrays.copyOf(secCoords, count),
-                                                    Arrays.copyOf(secStates, count)
+                                                    Arrays.copyOf(secStates, count),
+                                                    Arrays.copyOf(secModels, count)
                                             ));
                                         }
                                         break outer;
@@ -223,7 +222,8 @@ public final class KybClientState {
                             builtSections.add(new PreviewSection(
                                     minX, minY, minZ, maxX, maxY, maxZ,
                                     Arrays.copyOf(secCoords, count),
-                                    Arrays.copyOf(secStates, count)
+                                    Arrays.copyOf(secStates, count),
+                                    Arrays.copyOf(secModels, count)
                             ));
                         }
                     }
@@ -235,10 +235,12 @@ public final class KybClientState {
         }
 
         public BlockState blockAtLocal(int x, int y, int z) {
-            if (transformedGrid == null || x < 0 || y < 0 || z < 0 || x >= outSizeX || y >= outSizeY || z >= outSizeZ) {
+            if (resolvedPalette == null || x < 0 || y < 0 || z < 0 || x >= outSizeX || y >= outSizeY || z >= outSizeZ) {
                 return Blocks.AIR.defaultBlockState();
             }
-            BlockState st = transformedGrid[(y * outSizeZ + z) * outSizeX + x];
+            int srcIdx = SchematicTransform.inverseTransformBlockIndex(
+                    x, y, z, data.sizeX(), data.sizeZ(), mirror, rotation);
+            BlockState st = resolvedPalette[data.blockIndices()[srcIdx]];
             return st == null ? Blocks.AIR.defaultBlockState() : st;
         }
 
@@ -284,6 +286,11 @@ public final class KybClientState {
         statusById.clear();
         previewAssembler.clear();
         activePreview = null;
+        pos1 = null;
+        pos2 = null;
+        selectionScanDirty = true;
+        cachedNonVanillaCount = 0;
+        cachedNonVanillaSamples = List.of();
     }
 
     public static void onWandLeftClickBlock(BlockPos pos) {
@@ -291,10 +298,9 @@ public final class KybClientState {
         selectionScanDirty = true;
         Player player = Minecraft.getInstance().player;
         if (player != null) {
-            player.displayClientMessage(
+            player.sendOverlayMessage(
                     Component.translatable("msg.keepyourbuilding.pos1_set", formatPos(pos1))
-                            .withStyle(ChatFormatting.AQUA),
-                    true
+                            .withStyle(ChatFormatting.AQUA)
             );
         }
     }
@@ -304,10 +310,9 @@ public final class KybClientState {
         if (activePreview != null) {
             activePreview.origin = clickedPos.relative(face).immutable();
             if (player != null) {
-                player.displayClientMessage(
+                player.sendOverlayMessage(
                         Component.translatable("msg.keepyourbuilding.anchor_set", formatPos(activePreview.origin))
-                                .withStyle(ChatFormatting.GREEN),
-                        true
+                                .withStyle(ChatFormatting.GREEN)
                 );
             }
             return;
@@ -315,10 +320,9 @@ public final class KybClientState {
         pos2 = clickedPos.immutable();
         selectionScanDirty = true;
         if (player != null) {
-            player.displayClientMessage(
+            player.sendOverlayMessage(
                     Component.translatable("msg.keepyourbuilding.pos2_set", formatPos(pos2))
-                            .withStyle(ChatFormatting.GOLD),
-                    true
+                            .withStyle(ChatFormatting.GOLD)
             );
         }
     }
@@ -329,27 +333,25 @@ public final class KybClientState {
         if (player == null || mc.screen != null || scrollDelta == 0) {
             return false;
         }
-        if (!isHoldingWand(player) || !net.minecraft.client.gui.screens.Screen.hasAltDown()) {
+        if (!isHoldingWand(player) || !mc.hasAltDown()) {
             return false;
         }
         int step = scrollDelta > 0 ? 1 : -1;
         Direction look = getPrimaryLookDirection(player);
         if (activePreview != null) {
             activePreview.origin = activePreview.origin.relative(look, step);
-            player.displayClientMessage(
+            player.sendOverlayMessage(
                     Component.translatable("msg.keepyourbuilding.anchor_set", formatPos(activePreview.origin))
-                            .withStyle(ChatFormatting.GREEN),
-                    true
+                            .withStyle(ChatFormatting.GREEN)
             );
             return true;
         }
         if (pos2 != null) {
             pos2 = pos2.relative(look, step);
             selectionScanDirty = true;
-            player.displayClientMessage(
+            player.sendOverlayMessage(
                     Component.translatable("msg.keepyourbuilding.pos2_set", formatPos(pos2))
-                            .withStyle(ChatFormatting.GOLD),
-                    true
+                            .withStyle(ChatFormatting.GOLD)
             );
             return true;
         }
@@ -389,10 +391,7 @@ public final class KybClientState {
         selectionScanDirty = false;
     }
 
-    public static boolean hasCompleteSelection() {
-        return pos1 != null && pos2 != null;
-    }
-
+    public static boolean hasCompleteSelection() { return pos1 != null && pos2 != null; }
     public static int selectionSizeX() { return hasCompleteSelection() ? Math.abs(pos1.getX() - pos2.getX()) + 1 : 0; }
     public static int selectionSizeY() { return hasCompleteSelection() ? Math.abs(pos1.getY() - pos2.getY()) + 1 : 0; }
     public static int selectionSizeZ() { return hasCompleteSelection() ? Math.abs(pos1.getZ() - pos2.getZ()) + 1 : 0; }
@@ -404,9 +403,6 @@ public final class KybClientState {
                 && selectionSizeZ() <= serverMaxSizeZ;
     }
 
-    /**
-     * Chunk-section direct selection scan with empty-section O(1) skipping and IdentityHashMap block caching.
-     */
     public static void ensureSelectionScanned() {
         if (!selectionScanDirty || !hasCompleteSelection()) {
             return;
@@ -434,8 +430,10 @@ public final class KybClientState {
 
         int minCx = minX >> 4, maxCx = maxX >> 4;
         int minCz = minZ >> 4, maxCz = maxZ >> 4;
-        int startSec = Math.max(level.getMinSection(), minY >> 4);
-        int endSec = Math.min(level.getMaxSection() - 1, maxY >> 4);
+        int minSectionY = level.getMinSectionY();
+        int maxSectionY = level.getMaxSectionY();
+        int startSec = Math.max(minSectionY, minY >> 4);
+        int endSec = Math.min(maxSectionY, maxY >> 4);
 
         for (int cx = minCx; cx <= maxCx; cx++) {
             int xStart = Math.max(minX, cx << 4);
@@ -447,7 +445,7 @@ public final class KybClientState {
                 int zEnd = Math.min(maxZ, (cz << 4) + 15);
 
                 for (int secY = startSec; secY <= endSec; secY++) {
-                    LevelChunkSection section = chunk.getSection(chunk.getSectionIndexFromSectionY(secY));
+                    LevelChunkSection section = chunk.getSection(secY - minSectionY);
                     if (section.hasOnlyAir()) continue;
                     int yStart = Math.max(minY, secY << 4);
                     int yEnd = Math.min(maxY, (secY << 4) + 15);
@@ -469,7 +467,7 @@ public final class KybClientState {
                                 Block blk = st.getBlock();
                                 Boolean cached = nonVanillaCache.get(blk);
                                 if (cached == null) {
-                                    ResourceLocation rl = BuiltInRegistries.BLOCK.getKey(blk);
+                                    Identifier rl = BuiltInRegistries.BLOCK.getKey(blk);
                                     boolean nv = !"minecraft".equals(rl.getNamespace());
                                     nonVanillaCache.put(blk, nv);
                                     if (nv && samples.size() < 5) {
@@ -564,10 +562,9 @@ public final class KybClientState {
                 }
                 activePreview = new ActivePreview(chunkPayload.schematicId(), displayName, data, defaultOrigin);
                 if (player != null) {
-                    player.displayClientMessage(
+                    player.sendSystemMessage(
                             Component.translatable("msg.keepyourbuilding.preview_loaded", displayName)
-                                    .withStyle(ChatFormatting.GREEN),
-                            false
+                                    .withStyle(ChatFormatting.GREEN)
                     );
                 }
             } catch (IOException e) {
