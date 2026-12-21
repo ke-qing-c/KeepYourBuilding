@@ -1,0 +1,7 @@
+{
+  "type": "minecraft:function",
+  "function": "keepyourbuilding_gametest:export_migration_archive",
+  "environment": "minecraft:default",
+  "structure": "keepyourbuilding_gametest:arena_16x8x16",
+  "max_ticks": 120
+}

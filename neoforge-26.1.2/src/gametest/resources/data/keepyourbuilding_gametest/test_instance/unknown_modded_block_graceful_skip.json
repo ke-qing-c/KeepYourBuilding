@@ -1,0 +1,7 @@
+{
+  "type": "minecraft:function",
+  "function": "keepyourbuilding_gametest:unknown_modded_block_graceful_skip",
+  "environment": "minecraft:default",
+  "structure": "keepyourbuilding_gametest:arena_16x8x16",
+  "max_ticks": 120
+}

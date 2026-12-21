@@ -18,27 +18,46 @@ sourceSets {
         java.srcDir rootProject.file('shared-1.21.1/src/main/java')
         resources.srcDir rootProject.file('shared-1.21.1/src/main/resources')
     }
+    gametest {
+        java.srcDir rootProject.file('shared-1.21.1/src/gametest/java')
+        resources.srcDir rootProject.file('shared-1.21.1/src/gametest/resources')
+        compileClasspath += main.compileClasspath + main.output
+        runtimeClasspath += main.runtimeClasspath + main.output
+    }
 }
 
 neoForge {
     version = neoforge_1211_version
 
+    mods {
+        "${mod_id}" {
+            sourceSet sourceSets.main
+            sourceSet project(':core').sourceSets.main
+        }
+        keepyourbuilding_gametest {
+            sourceSet sourceSets.gametest
+        }
+    }
+
     runs {
         client {
             client()
             gameDirectory = project.file('run/client')
+            loadedMods = [mods.keepyourbuilding]
         }
         server {
             server()
             gameDirectory = project.file('run/server')
             programArgument '--nogui'
+            loadedMods = [mods.keepyourbuilding]
         }
-    }
-
-    mods {
-        "${mod_id}" {
-            sourceSet sourceSets.main
-            sourceSet project(':core').sourceSets.main
+        gameTestServer {
+            type = "gameTestServer"
+            gameDirectory = project.file('run/gametest')
+            sourceSet = sourceSets.gametest
+            loadedMods = [mods.keepyourbuilding, mods.keepyourbuilding_gametest]
+            systemProperty 'neoforge.enabledGameTestNamespaces', 'keepyourbuilding_gametest'
+            systemProperty 'kyb.handoff.dir', rootProject.layout.buildDirectory.dir('kyb-migration-handoff').get().asFile.absolutePath
         }
     }
 }

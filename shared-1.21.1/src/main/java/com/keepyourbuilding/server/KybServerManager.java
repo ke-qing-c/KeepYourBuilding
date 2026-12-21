@@ -60,6 +60,7 @@ public final class KybServerManager {
 
     private interface ActiveJob {
         boolean tick(int budget);
+        SchematicRepository targetRepo();
     }
 
     private KybServerManager(MinecraftServer server) throws IOException {
@@ -138,8 +139,8 @@ public final class KybServerManager {
                 KybCommon.LOGGER.error("Error ticking job for schematic {}", entry.getKey(), e);
                 it.remove();
                 try {
-                    repository.abortPlacement(entry.getKey());
-                    repository.abortUndo(entry.getKey());
+                    entry.getValue().targetRepo().abortPlacement(entry.getKey());
+                    entry.getValue().targetRepo().abortUndo(entry.getKey());
                 } catch (IOException ignored) {
                 }
             }
@@ -326,7 +327,7 @@ public final class KybServerManager {
             }
 
             PlacementJob job = new PlacementJob(
-                    payload.schematicId(), verify.metadata().name, level, player.getUUID(),
+                    repository, payload.schematicId(), verify.metadata().name, level, player.getUUID(),
                     player.getGameProfile().getName(), data, origin, rotation, mirror, payload.ignoreAir()
             );
             activeJobs.put(payload.schematicId(), job);
@@ -343,15 +344,81 @@ public final class KybServerManager {
     }
 
     public void handleUndoRequest(ServerPlayer player, KybPayloads.C2SUndoPlacementPayload payload) {
-        startUndoInternal(payload.schematicId(), payload.token(), payload.signature(), false, player.getUUID(), player.getGameProfile().getName());
+        startUndoInternal(repository, payload.schematicId(), payload.token(), payload.signature(), false, player.getUUID(), player.getGameProfile().getName());
     }
 
     public boolean adminForceUndo(String schematicId, ServerPlayer requesterOrNull, String actorName) {
-        return startUndoInternal(schematicId, "", "", true,
+        return startUndoInternal(repository, schematicId, "", "", true,
                 requesterOrNull == null ? null : requesterOrNull.getUUID(), actorName);
     }
 
+    public boolean isJobActive(String schematicId) {
+        return activeJobs.containsKey(schematicId);
+    }
+
+    public boolean startPlacementWithRepo(
+            SchematicRepository targetRepo,
+            String schematicId,
+            String token,
+            String signature,
+            ServerLevel level,
+            BlockPos origin,
+            RotationStep rotation,
+            MirrorMode mirror,
+            boolean ignoreAir,
+            UUID actorUuid,
+            String actorName
+    ) {
+        if (!config.allowPlacing || activeJobs.containsKey(schematicId)) {
+            return false;
+        }
+        try {
+            SchematicRepository.VerificationResult verify = targetRepo.verifyCredential(
+                    schematicId, token, signature, config.requireServerSignature);
+            if (!verify.valid() || verify.metadata() == null || verify.metadata().state != SchematicState.UNUSED) {
+                return false;
+            }
+            SchematicData data = targetRepo.loadActiveSchematic(schematicId);
+            SchematicTransform.IntVec3 tSize = SchematicTransform.transformedSize(data.sizeX(), data.sizeY(), data.sizeZ(), rotation);
+            if (origin.getY() < level.getMinBuildHeight() || origin.getY() + tSize.y() > level.getMaxBuildHeight()) {
+                return false;
+            }
+            if (!WorldSchematicEngine.areAllChunksLoaded(level,
+                    origin.getX(), origin.getZ(),
+                    origin.getX() + tSize.x() - 1, origin.getZ() + tSize.z() - 1)) {
+                return false;
+            }
+            if (!targetRepo.beginPlacement(schematicId, token, signature, config.requireServerSignature)) {
+                return false;
+            }
+            PlacementJob job = new PlacementJob(
+                    targetRepo, schematicId, verify.metadata().name, level, actorUuid,
+                    actorName, data, origin, rotation, mirror, ignoreAir
+            );
+            activeJobs.put(schematicId, job);
+            return true;
+        } catch (Exception e) {
+            KybCommon.LOGGER.error("Failed to start programmatic placement for {}", schematicId, e);
+            try {
+                targetRepo.abortPlacement(schematicId);
+            } catch (IOException ignored) {
+            }
+            return false;
+        }
+    }
+
+    public boolean startUndoWithRepo(
+            SchematicRepository targetRepo,
+            String schematicId,
+            String token,
+            String signature,
+            String actorName
+    ) {
+        return startUndoInternal(targetRepo, schematicId, token, signature, false, null, actorName);
+    }
+
     private boolean startUndoInternal(
+            SchematicRepository targetRepo,
             String schematicId,
             String token,
             String signature,
@@ -365,8 +432,8 @@ public final class KybServerManager {
             return false;
         }
         try {
-            Optional<SchematicMetadata> metaOpt = repository.getMetadata(schematicId);
-            Optional<UndoSnapshotData> snapOpt = repository.beginUndo(
+            Optional<SchematicMetadata> metaOpt = targetRepo.getMetadata(schematicId);
+            Optional<UndoSnapshotData> snapOpt = targetRepo.beginUndo(
                     schematicId, token, signature, config.requireServerSignature, adminBypass);
             if (snapOpt.isEmpty() || metaOpt.isEmpty()) {
                 if (player != null) sendResult(player, false, "msg.keepyourbuilding.undo_unavailable", "", "", false);
@@ -376,11 +443,11 @@ public final class KybServerManager {
             ResourceLocation dimRl = ResourceLocation.tryParse(snap.dimensionId());
             ServerLevel targetLevel = dimRl == null ? null : server.getLevel(ResourceKey.create(Registries.DIMENSION, dimRl));
             if (targetLevel == null) {
-                repository.abortUndo(schematicId);
+                targetRepo.abortUndo(schematicId);
                 if (player != null) sendResult(player, false, "msg.keepyourbuilding.undo_dimension_missing", snap.dimensionId(), "", false);
                 return false;
             }
-            UndoJob job = new UndoJob(schematicId, metaOpt.get().name, targetLevel, notifyPlayerUuid, actorName, snap);
+            UndoJob job = new UndoJob(targetRepo, schematicId, metaOpt.get().name, targetLevel, notifyPlayerUuid, actorName, snap);
             activeJobs.put(schematicId, job);
             if (player != null) {
                 sendResult(player, true, "msg.keepyourbuilding.undo_started", metaOpt.get().name, "", false);
@@ -389,7 +456,7 @@ public final class KybServerManager {
         } catch (Exception e) {
             KybCommon.LOGGER.error("Failed to start undo for {}", schematicId, e);
             try {
-                repository.abortUndo(schematicId);
+                targetRepo.abortUndo(schematicId);
             } catch (IOException ignored) {
             }
             if (player != null) sendResult(player, false, "msg.keepyourbuilding.internal_error", e.getMessage(), "", false);
@@ -405,6 +472,7 @@ public final class KybServerManager {
     // ==================== OPTIMIZED BATCHED PLACEMENT JOB ====================
 
     private final class PlacementJob implements ActiveJob {
+        private final SchematicRepository targetRepo;
         private final String schematicId;
         private final String name;
         private final ServerLevel level;
@@ -431,9 +499,10 @@ public final class KybServerManager {
         private int lastReportedPercent = -1;
 
         PlacementJob(
-                String schematicId, String name, ServerLevel level, UUID playerUuid, String playerName,
+                SchematicRepository targetRepo, String schematicId, String name, ServerLevel level, UUID playerUuid, String playerName,
                 SchematicData data, BlockPos origin, RotationStep rotation, MirrorMode mirror, boolean ignoreAir
         ) {
+            this.targetRepo = targetRepo;
             this.schematicId = schematicId;
             this.name = name;
             this.level = level;
@@ -449,6 +518,11 @@ public final class KybServerManager {
             this.outSizeY = tSize.y();
             this.outSizeZ = tSize.z();
             this.resolvedPalette = new BlockState[data.palette().size()];
+        }
+
+        @Override
+        public SchematicRepository targetRepo() {
+            return targetRepo;
         }
 
         @Override
@@ -518,7 +592,7 @@ public final class KybServerManager {
             }
 
             try {
-                repository.completePlacement(schematicId, undoSnapshot, playerUuid.toString(), playerName);
+                targetRepo.completePlacement(schematicId, undoSnapshot, playerUuid.toString(), playerName);
             } catch (IOException e) {
                 KybCommon.LOGGER.error("Failed to persist placement completion for {}", schematicId, e);
             }
@@ -591,6 +665,7 @@ public final class KybServerManager {
     // ==================== OPTIMIZED BATCHED LIVE-RECAPTURE UNDO JOB ====================
 
     private final class UndoJob implements ActiveJob {
+        private final SchematicRepository targetRepo;
         private final String schematicId;
         private final String name;
         private final ServerLevel level;
@@ -606,7 +681,8 @@ public final class KybServerManager {
         private int phase = 0;
         private int cursor = 0;
 
-        UndoJob(String schematicId, String name, ServerLevel level, UUID notifyPlayerUuid, String actorName, UndoSnapshotData snapshot) {
+        UndoJob(SchematicRepository targetRepo, String schematicId, String name, ServerLevel level, UUID notifyPlayerUuid, String actorName, UndoSnapshotData snapshot) {
+            this.targetRepo = targetRepo;
             this.schematicId = schematicId;
             this.name = name;
             this.level = level;
@@ -614,6 +690,11 @@ public final class KybServerManager {
             this.actorName = actorName;
             this.snapshot = snapshot;
             this.origin = new BlockPos(snapshot.originX(), snapshot.originY(), snapshot.originZ());
+        }
+
+        @Override
+        public SchematicRepository targetRepo() {
+            return targetRepo;
         }
 
         @Override
@@ -677,7 +758,7 @@ public final class KybServerManager {
             }
 
             try {
-                repository.completeUndo(schematicId, recapturedState, actorName);
+                targetRepo.completeUndo(schematicId, recapturedState, actorName);
                 previewCache.invalidateByPrefix(schematicId);
             } catch (IOException e) {
                 KybCommon.LOGGER.error("Failed to commit Undo recapture for {}", schematicId, e);

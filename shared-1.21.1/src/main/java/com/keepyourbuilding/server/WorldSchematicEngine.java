@@ -730,9 +730,11 @@ public final class WorldSchematicEngine {
             Rotation mcRot = toMcRotation(rotation);
 
             Entity created = EntityType.loadEntityRecursive(tag, level, ent -> {
-                float yaw = ent.mirror(mcMirror);
-                yaw = yaw + (ent.getYRot() - ent.rotate(mcRot));
+                float yaw = ent.rotate(mcRot);
+                yaw += ent.mirror(mcMirror) - ent.getYRot();
                 ent.moveTo(wx, wy, wz, yaw, ent.getXRot());
+                ent.setYBodyRot(yaw);
+                ent.setYHeadRot(yaw);
                 return ent;
             });
             if (created != null) {

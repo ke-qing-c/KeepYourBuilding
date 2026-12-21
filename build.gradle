@@ -44,3 +44,20 @@ tasks.register('buildAllMods') {
         }
     }
 }
+
+gradle.projectsEvaluated {
+    def nf1211Gt = project(':neoforge-1.21.1').tasks.named('runGameTestServer')
+    def nf2612Gt = project(':neoforge-26.1.2').tasks.named('runGameTestServer')
+    def fab1211Gt = project(':fabric-1.21.1').tasks.named('runGametest')
+    def fab2612Gt = project(':fabric-26.1.2').tasks.named('runGametest')
+
+    nf1211Gt.configure { mustRunAfter(fab1211Gt) }
+    nf2612Gt.configure { mustRunAfter(fab1211Gt, nf1211Gt) }
+    fab2612Gt.configure { mustRunAfter(fab1211Gt, nf1211Gt, nf2612Gt) }
+
+    tasks.register('runAllGameTests') {
+        group = 'verification'
+        description = 'Runs live in-game GameTests across all 4 targets including cross-version (1.21.1 -> 26.1.2) and cross-loader (Fabric <-> NeoForge) migrations'
+        dependsOn(fab1211Gt, nf1211Gt, nf2612Gt, fab2612Gt)
+    }
+}

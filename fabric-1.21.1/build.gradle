@@ -17,6 +17,12 @@ sourceSets {
         java.srcDir rootProject.file('shared-1.21.1/src/main/java')
         resources.srcDir rootProject.file('shared-1.21.1/src/main/resources')
     }
+    gametest {
+        java.srcDir rootProject.file('shared-1.21.1/src/gametest/java')
+        resources.srcDir rootProject.file('shared-1.21.1/src/gametest/resources')
+        compileClasspath += main.compileClasspath + main.output
+        runtimeClasspath += main.runtimeClasspath + main.output
+    }
 }
 
 loom {
@@ -33,6 +39,16 @@ loom {
             runDir = "run/server"
             programArgs "--nogui"
             ideConfigGenerated = true
+        }
+        gametest {
+            server()
+            configName = "Fabric 1.21.1 GameTest"
+            runDir = "run/gametest"
+            source sourceSets.gametest
+            vmArg "-Dfabric-api.gametest"
+            vmArg "-Dfabric-api.gametest.report-file=${project.layout.buildDirectory.get().asFile}/test-results/gametest/junit.xml"
+            vmArg "-Dkyb.handoff.dir=${rootProject.layout.buildDirectory.get().asFile}/kyb-migration-handoff"
+            ideConfigGenerated = false
         }
     }
 }

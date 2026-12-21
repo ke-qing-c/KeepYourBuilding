@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "keepyourbuilding-gametest",
+  "version": "1.0.0",
+  "name": "KeepYourBuilding GameTest (Fabric 1.21.1)",
+  "environment": "*",
+  "entrypoints": {
+    "fabric-gametest": [
+      "com.keepyourbuilding.fabric.gametest.KybFabric1211GameTests"
+    ]
+  },
+  "depends": {
+    "keepyourbuilding": "*"
+  }
+}
