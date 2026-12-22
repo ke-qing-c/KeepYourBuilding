@@ -36,6 +36,10 @@ public final class ServerConfig {
     public boolean preserveContainerItems = true;
     public boolean preserveEntities = true;
 
+    public boolean preventOverlappingSelections = true;
+    public PackOnSaveMode packOnSaveMode = PackOnSaveMode.FULL_CLEAR;
+    public boolean allowPlayerRevokeUnused = true;
+
     public List<String> blacklistedBlocks = new ArrayList<>(List.of(
             "minecraft:bedrock",
             "minecraft:command_block",
@@ -89,6 +93,7 @@ public final class ServerConfig {
         maxSizeY = Math.max(1, maxSizeY);
         blocksPerTick = Math.max(64, Math.min(65536, blocksPerTick));
         undoWindowDays = Math.max(0, undoWindowDays);
+        if (packOnSaveMode == null) packOnSaveMode = PackOnSaveMode.FULL_CLEAR;
 
         if (blacklistedBlocks == null) blacklistedBlocks = new ArrayList<>();
         if (blacklistedItems == null) blacklistedItems = new ArrayList<>();

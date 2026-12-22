@@ -42,6 +42,10 @@ public interface KybClientBridge {
         @Override
         public void onOperationResult(KybPayloads.S2COperationResultPayload payload) {
         }
+
+        @Override
+        public void onLockedRegions(KybPayloads.S2CLockedRegionsPayload payload) {
+        }
     };
 
     void sendToServer(CustomPacketPayload payload);
@@ -59,4 +63,6 @@ public interface KybClientBridge {
     void onPreviewChunk(KybPayloads.S2CPreviewChunkPayload payload);
 
     void onOperationResult(KybPayloads.S2COperationResultPayload payload);
+
+    void onLockedRegions(KybPayloads.S2CLockedRegionsPayload payload);
 }

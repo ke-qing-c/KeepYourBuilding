@@ -1,6 +1,7 @@
 package com.keepyourbuilding.server;
 
 import com.keepyourbuilding.KybCommon;
+import com.keepyourbuilding.core.config.PackOnSaveMode;
 import com.keepyourbuilding.core.storage.SchematicMetadata;
 import com.keepyourbuilding.core.storage.SchematicRepository;
 import com.keepyourbuilding.network.KybPayloads;
@@ -18,6 +19,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 
 public final class KybCommands {
@@ -55,13 +57,35 @@ public final class KybCommands {
                         .then(Commands.literal("undo")
                                 .then(Commands.argument("id", StringArgumentType.word())
                                         .executes(ctx -> forceUndo(ctx.getSource(), StringArgumentType.getString(ctx, "id")))))
+                        .then(Commands.literal("unlock")
+                                .then(Commands.argument("id", StringArgumentType.word())
+                                        .executes(ctx -> unlockRegion(ctx.getSource(), StringArgumentType.getString(ctx, "id")))))
+                        .then(Commands.literal("revoke")
+                                .then(Commands.argument("id", StringArgumentType.word())
+                                        .executes(ctx -> forceRevoke(ctx.getSource(), StringArgumentType.getString(ctx, "id"), true))
+                                        .then(Commands.literal("unpack")
+                                                .executes(ctx -> forceRevoke(ctx.getSource(), StringArgumentType.getString(ctx, "id"), true)))
+                                        .then(Commands.literal("no-unpack")
+                                                .executes(ctx -> forceRevoke(ctx.getSource(), StringArgumentType.getString(ctx, "id"), false)))))
                         .then(Commands.literal("config")
                                 .then(Commands.literal("allowSaving")
                                         .then(Commands.argument("enabled", BoolArgumentType.bool())
                                                 .executes(ctx -> setConfigFlag(ctx.getSource(), "allowSaving", BoolArgumentType.getBool(ctx, "enabled")))))
                                 .then(Commands.literal("allowPlacing")
                                         .then(Commands.argument("enabled", BoolArgumentType.bool())
-                                                .executes(ctx -> setConfigFlag(ctx.getSource(), "allowPlacing", BoolArgumentType.getBool(ctx, "enabled"))))))
+                                                .executes(ctx -> setConfigFlag(ctx.getSource(), "allowPlacing", BoolArgumentType.getBool(ctx, "enabled")))))
+                                .then(Commands.literal("preventOverlap")
+                                        .then(Commands.argument("enabled", BoolArgumentType.bool())
+                                                .executes(ctx -> setConfigFlag(ctx.getSource(), "preventOverlap", BoolArgumentType.getBool(ctx, "enabled")))))
+                                .then(Commands.literal("packOnSave")
+                                        .then(Commands.argument("mode", StringArgumentType.word())
+                                                .suggests((ctx, builder) -> {
+                                                    for (PackOnSaveMode mode : PackOnSaveMode.values()) {
+                                                        builder.suggest(mode.name());
+                                                    }
+                                                    return builder.buildFuture();
+                                                })
+                                                .executes(ctx -> setPackOnSave(ctx.getSource(), StringArgumentType.getString(ctx, "mode"))))))
                         .then(Commands.literal("reload")
                                 .executes(ctx -> reloadConfig(ctx.getSource())))
                 )
@@ -84,6 +108,7 @@ public final class KybCommands {
                 ChatFormatting stateColor = switch (m.state) {
                     case UNUSED -> ChatFormatting.GREEN;
                     case USED -> ChatFormatting.GOLD;
+                    case REVOKED -> ChatFormatting.RED;
                     default -> ChatFormatting.YELLOW;
                 };
                 String line = String.format("[%s] %s | by %s | %dx%dx%d | %s%s",
@@ -116,6 +141,18 @@ public final class KybCommands {
             source.sendSuccess(() -> Component.literal("State: " + m.state + " | Uses: " + m.useCount + " | Undos: " + m.undoCount + " | ActiveRevision: " + m.hasActiveRevision), false);
             if (m.hasNonVanillaBlocks) {
                 source.sendSuccess(() -> Component.literal("Non-Vanilla Blocks: " + m.nonVanillaBlockCount + " " + m.nonVanillaBlockSamples).withStyle(ChatFormatting.RED), false);
+            }
+            if (m.sourceDimension != null && !m.sourceDimension.isBlank()) {
+                source.sendSuccess(() -> Component.literal("Source Region: " + m.sourceDimension
+                        + " (" + m.sourceMinX + "," + m.sourceMinY + "," + m.sourceMinZ + ") ~ ("
+                        + m.sourceMaxX + "," + m.sourceMaxY + "," + m.sourceMaxZ + ")"
+                        + " | RegionLocked=" + m.sourceRegionLocked
+                        + " | PackMode=" + m.packModeUsed
+                        + " | PackedCleared=" + m.packedCleared), false);
+            }
+            if (m.revokedAt > 0) {
+                source.sendSuccess(() -> Component.literal("Revoked: " + TIME_FMT.format(Instant.ofEpochMilli(m.revokedAt))
+                        + " by " + m.revokedByName).withStyle(ChatFormatting.RED), false);
             }
             if (m.lastPlacedAt > 0) {
                 source.sendSuccess(() -> Component.literal("Last Placed: by " + m.lastPlacedByName + " at " + m.lastPlacedDimension
@@ -205,6 +242,53 @@ public final class KybCommands {
         }
     }
 
+    private static int unlockRegion(CommandSourceStack source, String idPrefix) {
+        KybServerManager mgr = KybServerManager.get();
+        if (mgr == null) return 0;
+        Optional<String> fullId = mgr.repository().resolvePrefixId(idPrefix);
+        if (fullId.isEmpty()) {
+            source.sendFailure(Component.literal("Schematic ID not found or ambiguous: " + idPrefix));
+            return 0;
+        }
+        try {
+            Optional<SchematicMetadata> updated = mgr.repository().adminUnlockRegion(fullId.get(), source.getTextName());
+            if (updated.isEmpty()) {
+                source.sendFailure(Component.literal("Schematic not found."));
+                return 0;
+            }
+            SchematicMetadata m = updated.get();
+            if (mgr.worldId().equals(m.sourceWorldId) && m.sourceDimension != null) {
+                mgr.broadcastLockedRegionsInDimension(m.sourceDimension);
+            }
+            source.sendSuccess(() -> Component.literal("Unlocked source region for '" + m.name + "'.")
+                    .withStyle(ChatFormatting.GREEN), true);
+            return 1;
+        } catch (Exception e) {
+            source.sendFailure(Component.literal("Unlock failed: " + e.getMessage()));
+            return 0;
+        }
+    }
+
+    private static int forceRevoke(CommandSourceStack source, String idPrefix, boolean unpack) {
+        KybServerManager mgr = KybServerManager.get();
+        if (mgr == null) return 0;
+        Optional<String> fullId = mgr.repository().resolvePrefixId(idPrefix);
+        if (fullId.isEmpty()) {
+            source.sendFailure(Component.literal("Schematic ID not found or ambiguous: " + idPrefix));
+            return 0;
+        }
+        ServerPlayer player = source.getPlayer();
+        boolean ok = mgr.adminForceRevoke(fullId.get(), player, source.getTextName(), unpack);
+        if (ok) {
+            source.sendSuccess(() -> Component.literal("Revoked schematic " + fullId.get() + " (unpack=" + unpack + ").")
+                    .withStyle(ChatFormatting.GREEN), true);
+            return 1;
+        } else {
+            source.sendFailure(Component.literal("Cannot revoke schematic (not in UNUSED state, busy, or unpack unavailable)."));
+            return 0;
+        }
+    }
+
     private static int setConfigFlag(CommandSourceStack source, String flag, boolean enabled) {
         KybServerManager mgr = KybServerManager.get();
         if (mgr == null) return 0;
@@ -212,10 +296,35 @@ public final class KybCommands {
             mgr.config().allowSaving = enabled;
         } else if ("allowPlacing".equals(flag)) {
             mgr.config().allowPlacing = enabled;
+        } else if ("preventOverlap".equals(flag)) {
+            mgr.config().preventOverlappingSelections = enabled;
         }
         try {
             mgr.saveConfig();
             source.sendSuccess(() -> Component.literal("Updated KeepYourBuilding " + flag + " = " + enabled)
+                    .withStyle(ChatFormatting.GREEN), true);
+            return 1;
+        } catch (Exception e) {
+            source.sendFailure(Component.literal("Failed to save config: " + e.getMessage()));
+            return 0;
+        }
+    }
+
+    private static int setPackOnSave(CommandSourceStack source, String rawMode) {
+        KybServerManager mgr = KybServerManager.get();
+        if (mgr == null) return 0;
+        PackOnSaveMode parsed;
+        try {
+            parsed = PackOnSaveMode.valueOf(rawMode.toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            source.sendFailure(Component.literal("Invalid packOnSave mode: " + rawMode
+                    + ". Expected FULL_CLEAR, CLEAR_CONTAINERS_AND_ENTITIES, or NONE."));
+            return 0;
+        }
+        mgr.config().packOnSaveMode = parsed;
+        try {
+            mgr.saveConfig();
+            source.sendSuccess(() -> Component.literal("Updated KeepYourBuilding packOnSaveMode = " + parsed.name())
                     .withStyle(ChatFormatting.GREEN), true);
             return 1;
         } catch (Exception e) {

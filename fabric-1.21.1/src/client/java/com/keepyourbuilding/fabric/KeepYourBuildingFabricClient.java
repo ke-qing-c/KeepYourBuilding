@@ -50,6 +50,8 @@ public final class KeepYourBuildingFabricClient implements ClientModInitializer 
                 (payload, ctx) -> KybClientNetwork.handlePreviewChunk(payload));
         ClientPlayNetworking.registerGlobalReceiver(KybPayloads.S2COperationResultPayload.TYPE,
                 (payload, ctx) -> KybClientNetwork.handleOperationResult(payload));
+        ClientPlayNetworking.registerGlobalReceiver(KybPayloads.S2CLockedRegionsPayload.TYPE,
+                (payload, ctx) -> KybClientNetwork.handleLockedRegions(payload));
 
         ClientTickEvents.END_CLIENT_TICK.register(mc -> {
             if (mc.player == null) return;
@@ -138,6 +140,11 @@ public final class KeepYourBuildingFabricClient implements ClientModInitializer 
         @Override
         public void onOperationResult(KybPayloads.S2COperationResultPayload payload) {
             KybClientNetwork.handleOperationResult(payload);
+        }
+
+        @Override
+        public void onLockedRegions(KybPayloads.S2CLockedRegionsPayload payload) {
+            KybClientNetwork.handleLockedRegions(payload);
         }
     }
 }

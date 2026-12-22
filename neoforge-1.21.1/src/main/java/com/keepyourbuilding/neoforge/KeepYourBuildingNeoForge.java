@@ -95,6 +95,12 @@ public final class KeepYourBuildingNeoForge {
                         KybServerManager.get().handleUndoRequest(sp, payload);
                     }
                 }));
+        registrar.playToServer(KybPayloads.C2SRevokeSchematicPayload.TYPE, KybPayloads.C2SRevokeSchematicPayload.STREAM_CODEC,
+                (payload, ctx) -> ctx.enqueueWork(() -> {
+                    if (ctx.player() instanceof ServerPlayer sp && KybServerManager.get() != null) {
+                        KybServerManager.get().handleRevokeRequest(sp, payload);
+                    }
+                }));
 
         // S2C (dispatched via pure common KybClientBridge so server bytecode never references client classes)
         registrar.playToClient(KybPayloads.S2CCredentialIssuedPayload.TYPE, KybPayloads.S2CCredentialIssuedPayload.STREAM_CODEC,
@@ -105,6 +111,8 @@ public final class KeepYourBuildingNeoForge {
                 (payload, ctx) -> KybCommon.client().onPreviewChunk(payload));
         registrar.playToClient(KybPayloads.S2COperationResultPayload.TYPE, KybPayloads.S2COperationResultPayload.STREAM_CODEC,
                 (payload, ctx) -> KybCommon.client().onOperationResult(payload));
+        registrar.playToClient(KybPayloads.S2CLockedRegionsPayload.TYPE, KybPayloads.S2CLockedRegionsPayload.STREAM_CODEC,
+                (payload, ctx) -> KybCommon.client().onLockedRegions(payload));
     }
 
     private void onLeftClickBlock(PlayerInteractEvent.LeftClickBlock event) {

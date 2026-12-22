@@ -95,12 +95,19 @@ public final class KeepYourBuildingNeoForge {
                         KybServerManager.get().handleUndoRequest(sp, payload);
                     }
                 }));
+        registrar.playToServer(KybPayloads.C2SRevokeSchematicPayload.TYPE, KybPayloads.C2SRevokeSchematicPayload.STREAM_CODEC,
+                (payload, ctx) -> ctx.enqueueWork(() -> {
+                    if (ctx.player() instanceof ServerPlayer sp && KybServerManager.get() != null) {
+                        KybServerManager.get().handleRevokeRequest(sp, payload);
+                    }
+                }));
 
         // Register S2C payload codecs only; client handlers are bound in @Mod(dist = Dist.CLIENT) via RegisterClientPayloadHandlersEvent
         registrar.playToClient(KybPayloads.S2CCredentialIssuedPayload.TYPE, KybPayloads.S2CCredentialIssuedPayload.STREAM_CODEC);
         registrar.playToClient(KybPayloads.S2CCredentialStatusListPayload.TYPE, KybPayloads.S2CCredentialStatusListPayload.STREAM_CODEC);
         registrar.playToClient(KybPayloads.S2CPreviewChunkPayload.TYPE, KybPayloads.S2CPreviewChunkPayload.STREAM_CODEC);
         registrar.playToClient(KybPayloads.S2COperationResultPayload.TYPE, KybPayloads.S2COperationResultPayload.STREAM_CODEC);
+        registrar.playToClient(KybPayloads.S2CLockedRegionsPayload.TYPE, KybPayloads.S2CLockedRegionsPayload.STREAM_CODEC);
     }
 
     private void onLeftClickBlock(PlayerInteractEvent.LeftClickBlock event) {

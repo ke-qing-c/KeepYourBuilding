@@ -133,6 +133,8 @@ public final class KeepYourBuildingNeoForgeClient {
                 (payload, ctx) -> KybClientNetwork.handlePreviewChunk(payload));
         event.register(KybPayloads.S2COperationResultPayload.TYPE,
                 (payload, ctx) -> KybClientNetwork.handleOperationResult(payload));
+        event.register(KybPayloads.S2CLockedRegionsPayload.TYPE,
+                (payload, ctx) -> KybClientNetwork.handleLockedRegions(payload));
     }
 
     public static void onOperationResult(KybPayloads.S2COperationResultPayload payload) {
@@ -178,6 +180,11 @@ public final class KeepYourBuildingNeoForgeClient {
         @Override
         public void onOperationResult(KybPayloads.S2COperationResultPayload payload) {
             KeepYourBuildingNeoForgeClient.onOperationResult(payload);
+        }
+
+        @Override
+        public void onLockedRegions(KybPayloads.S2CLockedRegionsPayload payload) {
+            KybClientNetwork.handleLockedRegions(payload);
         }
     }
 }

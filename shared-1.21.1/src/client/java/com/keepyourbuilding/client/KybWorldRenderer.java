@@ -61,6 +61,12 @@ public final class KybWorldRenderer {
             renderSelection(poseStack, bufferSource);
         }
 
+        Player player = mc.player;
+        if (player != null && (KybClientState.isHoldingWand(player)
+                || KybClientState.pos1() != null || KybClientState.pos2() != null)) {
+            renderLockedRegions(poseStack, bufferSource, mc, camPos, frustum);
+        }
+
         KybClientState.ActivePreview preview = KybClientState.activePreview();
         if (preview != null) {
             renderPreview(poseStack, bufferSource, mc, level, preview, camPos, frustum);
@@ -96,9 +102,67 @@ public final class KybWorldRenderer {
             int maxX = Math.max(p1.getX(), p2.getX()) + 1;
             int maxY = Math.max(p1.getY(), p2.getY()) + 1;
             int maxZ = Math.max(p1.getZ(), p2.getZ()) + 1;
-            boolean ok = KybClientState.isSelectionWithinLimits();
+            boolean ok = KybClientState.isSelectionWithinLimits()
+                    && KybClientState.findOverlappingLockedRegion() == null;
             LevelRenderer.renderLineBox(poseStack, lines, minX, minY, minZ, maxX, maxY, maxZ,
-                    ok ? 0.25f : 1.0f, ok ? 0.95f : 0.20f, ok ? 0.85f : 0.20f, 0.95f);
+                    ok ? 0.25f : 1.0f, ok ? 0.95f : 0.15f, ok ? 0.85f : 0.15f, 0.95f);
+        }
+    }
+
+    private static void renderLockedRegions(
+            PoseStack poseStack,
+            MultiBufferSource bufferSource,
+            Minecraft mc,
+            Vec3 camPos,
+            Frustum frustum
+    ) {
+        List<KybPayloads.LockedRegionView> regions = KybClientState.lockedRegionsForCurrentDimension();
+        if (regions.isEmpty()) {
+            return;
+        }
+        double maxDist = (mc.options.getEffectiveRenderDistance() * 16.0) + 24.0;
+        BlockPos p1 = KybClientState.pos1();
+        BlockPos p2 = KybClientState.pos2();
+        boolean hasSel = p1 != null && p2 != null;
+        int sMinX = hasSel ? Math.min(p1.getX(), p2.getX()) : 0;
+        int sMinY = hasSel ? Math.min(p1.getY(), p2.getY()) : 0;
+        int sMinZ = hasSel ? Math.min(p1.getZ(), p2.getZ()) : 0;
+        int sMaxX = hasSel ? Math.max(p1.getX(), p2.getX()) : 0;
+        int sMaxY = hasSel ? Math.max(p1.getY(), p2.getY()) : 0;
+        int sMaxZ = hasSel ? Math.max(p1.getZ(), p2.getZ()) : 0;
+
+        VertexConsumer lines = bufferSource.getBuffer(RenderType.lines());
+        for (int i = 0; i < regions.size(); i++) {
+            KybPayloads.LockedRegionView r = regions.get(i);
+            double minX = r.minX(), minY = r.minY(), minZ = r.minZ();
+            double maxX = r.maxX() + 1.0, maxY = r.maxY() + 1.0, maxZ = r.maxZ() + 1.0;
+
+            double halfX = (maxX - minX) * 0.5;
+            double halfY = (maxY - minY) * 0.5;
+            double halfZ = (maxZ - minZ) * 0.5;
+            double cx = minX + halfX - camPos.x;
+            double cy = minY + halfY - camPos.y;
+            double cz = minZ + halfZ - camPos.z;
+            double radius = maxDist + Math.sqrt(halfX * halfX + halfY * halfY + halfZ * halfZ);
+            if (cx * cx + cy * cy + cz * cz > radius * radius) {
+                continue;
+            }
+            if (frustum != null && !frustum.isVisible(new AABB(minX, minY, minZ, maxX, maxY, maxZ))) {
+                continue;
+            }
+
+            boolean hit = hasSel && r.intersects(sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ);
+            if (hit) {
+                LevelRenderer.renderLineBox(poseStack, lines,
+                        minX - 0.015, minY - 0.015, minZ - 0.015,
+                        maxX + 0.015, maxY + 0.015, maxZ + 0.015,
+                        1.0f, 0.05f, 0.05f, 1.0f);
+            } else {
+                LevelRenderer.renderLineBox(poseStack, lines,
+                        minX - 0.004, minY - 0.004, minZ - 0.004,
+                        maxX + 0.004, maxY + 0.004, maxZ + 0.004,
+                        1.0f, 0.28f, 0.22f, 0.72f);
+            }
         }
     }
 
@@ -218,9 +282,13 @@ public final class KybWorldRenderer {
             Component line1 = Component.translatable("hud.keepyourbuilding.selection", sx, sy, sz, sx * sy * sz);
             boolean hasNonVanilla = KybClientState.nonVanillaBlockCount() > 0;
             boolean within = KybClientState.isSelectionWithinLimits();
+            KybPayloads.LockedRegionView overlap = KybClientState.findOverlappingLockedRegion();
+            boolean valid = within && overlap == null;
             Component line2 = !within
                     ? Component.translatable("gui.keepyourbuilding.selection_oversize").withStyle(ChatFormatting.RED)
-                    : (hasNonVanilla ? Component.translatable("gui.keepyourbuilding.non_vanilla_warning").withStyle(ChatFormatting.RED) : null);
+                    : (overlap != null
+                    ? Component.translatable("gui.keepyourbuilding.selection_overlap", overlap.name()).withStyle(ChatFormatting.RED)
+                    : (hasNonVanilla ? Component.translatable("gui.keepyourbuilding.non_vanilla_warning").withStyle(ChatFormatting.RED) : null));
             int w = mc.font.width(line1) + 12;
             int h = 15;
             if (line2 != null) {
@@ -228,7 +296,7 @@ public final class KybWorldRenderer {
                 h += 11;
             }
             graphics.fill(x - 4, y - 4, x + w, y + h, 0x99101A2B);
-            graphics.drawString(mc.font, line1, x, y, within ? 0xFF80DEEA : 0xFFFF5252);
+            graphics.drawString(mc.font, line1, x, y, valid ? 0xFF80DEEA : 0xFFFF5252);
             if (line2 != null) {
                 graphics.drawString(mc.font, line2, x, y + 11, 0xFFFF5252);
             }

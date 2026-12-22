@@ -54,6 +54,8 @@ public final class KybClientState {
     private static int serverMaxSizeY = 256;
     private static int serverMaxSizeZ = 128;
     private static final Map<String, KybPayloads.SchematicStatusView> statusById = new ConcurrentHashMap<>();
+    private static String lockedRegionsDimension = "";
+    private static List<KybPayloads.LockedRegionView> lockedRegions = List.of();
 
     private static final ChunkedTransfer.Assembler previewAssembler = new ChunkedTransfer.Assembler();
     private static ActivePreview activePreview;
@@ -263,6 +265,8 @@ public final class KybClientState {
 
     public static void onDisconnect() {
         statusById.clear();
+        lockedRegionsDimension = "";
+        lockedRegions = List.of();
         previewAssembler.clear();
         activePreview = null;
         pos1 = null;
@@ -272,9 +276,55 @@ public final class KybClientState {
         cachedNonVanillaSamples = List.of();
     }
 
+    public static String currentDimensionId() {
+        ClientLevel level = Minecraft.getInstance().level;
+        return level == null ? "" : level.dimension().location().toString();
+    }
+
+    public static void updateLockedRegions(String dimensionId, List<KybPayloads.LockedRegionView> regions) {
+        lockedRegionsDimension = dimensionId == null ? "" : dimensionId;
+        lockedRegions = regions == null ? List.of() : List.copyOf(regions);
+    }
+
+    public static List<KybPayloads.LockedRegionView> lockedRegionsForCurrentDimension() {
+        String dim = currentDimensionId();
+        if (dim.isEmpty() || !dim.equals(lockedRegionsDimension)) {
+            return List.of();
+        }
+        return lockedRegions;
+    }
+
+    public static KybPayloads.LockedRegionView findOverlappingLockedRegion() {
+        if (!hasCompleteSelection()) {
+            return null;
+        }
+        int minX = Math.min(pos1.getX(), pos2.getX());
+        int minY = Math.min(pos1.getY(), pos2.getY());
+        int minZ = Math.min(pos1.getZ(), pos2.getZ());
+        int maxX = Math.max(pos1.getX(), pos2.getX());
+        int maxY = Math.max(pos1.getY(), pos2.getY());
+        int maxZ = Math.max(pos1.getZ(), pos2.getZ());
+        List<KybPayloads.LockedRegionView> list = lockedRegionsForCurrentDimension();
+        for (int i = 0; i < list.size(); i++) {
+            KybPayloads.LockedRegionView r = list.get(i);
+            if (r.intersects(minX, minY, minZ, maxX, maxY, maxZ)) {
+                return r;
+            }
+        }
+        return null;
+    }
+
+    private static void refreshLockedRegionsIfDimensionChanged() {
+        String dim = currentDimensionId();
+        if (!dim.isEmpty() && !dim.equals(lockedRegionsDimension) && Minecraft.getInstance().player != null) {
+            KybClientNetwork.requestRefreshAllCredentials();
+        }
+    }
+
     public static void onWandLeftClickBlock(BlockPos pos) {
         pos1 = pos.immutable();
         selectionScanDirty = true;
+        refreshLockedRegionsIfDimensionChanged();
         Player player = Minecraft.getInstance().player;
         if (player != null) {
             player.displayClientMessage(
@@ -300,6 +350,7 @@ public final class KybClientState {
         }
         pos2 = clickedPos.immutable();
         selectionScanDirty = true;
+        refreshLockedRegionsIfDimensionChanged();
         if (player != null) {
             player.displayClientMessage(
                     Component.translatable("msg.keepyourbuilding.pos2_set", formatPos(pos2))
@@ -360,11 +411,13 @@ public final class KybClientState {
     public static void setPos1(BlockPos p) {
         pos1 = p == null ? null : p.immutable();
         selectionScanDirty = true;
+        refreshLockedRegionsIfDimensionChanged();
     }
 
     public static void setPos2(BlockPos p) {
         pos2 = p == null ? null : p.immutable();
         selectionScanDirty = true;
+        refreshLockedRegionsIfDimensionChanged();
     }
 
     public static void clearSelection() {

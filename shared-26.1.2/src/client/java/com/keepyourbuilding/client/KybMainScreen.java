@@ -21,7 +21,8 @@ public class KybMainScreen extends Screen {
         NONE,
         IMPORT_KEY,
         CONFIRM_PLACE,
-        CONFIRM_UNDO
+        CONFIRM_UNDO,
+        CONFIRM_REVOKE
     }
 
     private int activeTab = 1;
@@ -110,7 +111,8 @@ public class KybMainScreen extends Screen {
         int btnY = y + 28;
         boolean canSave = KybClientState.serverAllowSaving()
                 && KybClientState.hasCompleteSelection()
-                && KybClientState.isSelectionWithinLimits();
+                && KybClientState.isSelectionWithinLimits()
+                && KybClientState.findOverlappingLockedRegion() == null;
 
         Button saveBtn = Button.builder(Component.translatable("gui.keepyourbuilding.btn.save"), b -> {
             if (KybClientState.hasCompleteSelection()) {
@@ -266,7 +268,10 @@ public class KybMainScreen extends Screen {
             Button loadPrev = Button.builder(Component.translatable("gui.keepyourbuilding.btn.load_preview"), b -> {
                 KybClientNetwork.requestPreview(selected.credential());
             }).bounds(rx, ay, rw, btnH + 2).build();
-            loadPrev.active = st != null && !"INVALID".equals(st.statusCode()) && !"NOT_FOUND".equals(st.statusCode());
+            loadPrev.active = st != null
+                    && !"INVALID".equals(st.statusCode())
+                    && !"NOT_FOUND".equals(st.statusCode())
+                    && !"REVOKED".equals(st.statusCode());
             addRenderableWidget(loadPrev);
         } else {
             addRenderableWidget(Button.builder(Component.translatable("gui.keepyourbuilding.btn.clear_preview"), b -> {
@@ -325,6 +330,22 @@ public class KybMainScreen extends Screen {
                         modalMode = ModalMode.CONFIRM_UNDO;
                         rebuildLayout();
                     }).bounds(rx, bottomY, rw, 18).build());
+        } else if (isUnused && st.canRevoke()) {
+            int halfRw = rw / 2 - 2;
+            Button placeBtn = Button.builder(Component.translatable("gui.keepyourbuilding.btn.place"), b -> {
+                modalMode = ModalMode.CONFIRM_PLACE;
+                rebuildLayout();
+            }).bounds(rx, bottomY, halfRw, 18).build();
+            placeBtn.active = KybClientState.serverAllowPlacing() && previewMatches;
+            addRenderableWidget(placeBtn);
+
+            Component revokeLabel = Component.translatable(st.willUnpackOnRevoke()
+                    ? "gui.keepyourbuilding.btn.revoke_unpack"
+                    : "gui.keepyourbuilding.btn.revoke");
+            addRenderableWidget(Button.builder(revokeLabel, b -> {
+                modalMode = ModalMode.CONFIRM_REVOKE;
+                rebuildLayout();
+            }).bounds(rx + halfRw + 4, bottomY, rw - halfRw - 4, 18).build());
         } else {
             Button placeBtn = Button.builder(Component.translatable("gui.keepyourbuilding.btn.place"), b -> {
                 modalMode = ModalMode.CONFIRM_PLACE;
@@ -387,17 +408,19 @@ public class KybMainScreen extends Screen {
                 modalFeedback = null;
                 rebuildLayout();
             }).bounds(mx + 20 + (mw - 34) / 2, my + mh - 30, (mw - 34) / 2, 20).build());
-        } else if (modalMode == ModalMode.CONFIRM_PLACE || modalMode == ModalMode.CONFIRM_UNDO) {
-            boolean isPlace = modalMode == ModalMode.CONFIRM_PLACE;
+        } else if (modalMode == ModalMode.CONFIRM_PLACE || modalMode == ModalMode.CONFIRM_UNDO || modalMode == ModalMode.CONFIRM_REVOKE) {
+            ModalMode modeSnapshot = modalMode;
             addRenderableWidget(Button.builder(Component.translatable("gui.keepyourbuilding.btn.confirm"), b -> {
                 ClientCredentialStore.StoredCredential sel = selectedSchematicId == null
                         ? null
                         : KybClientState.credentialStore().findBySchematicId(selectedSchematicId).orElse(null);
                 if (sel != null) {
-                    if (isPlace && KybClientState.activePreview() != null) {
+                    if (modeSnapshot == ModalMode.CONFIRM_PLACE && KybClientState.activePreview() != null) {
                         KybClientNetwork.requestPlace(sel.credential(), KybClientState.activePreview());
-                    } else if (!isPlace) {
+                    } else if (modeSnapshot == ModalMode.CONFIRM_UNDO) {
                         KybClientNetwork.requestUndo(sel.credential());
+                    } else if (modeSnapshot == ModalMode.CONFIRM_REVOKE) {
+                        KybClientNetwork.requestRevoke(sel.credential());
                     }
                 }
                 modalMode = ModalMode.NONE;
@@ -472,6 +495,20 @@ public class KybMainScreen extends Screen {
 
         if (!within) {
             graphics.text(this.font, Component.translatable("gui.keepyourbuilding.selection_oversize"), x, y, 0xFFFF5252);
+            return;
+        }
+
+        KybPayloads.LockedRegionView overlap = KybClientState.findOverlappingLockedRegion();
+        if (overlap != null) {
+            graphics.text(this.font,
+                    Component.translatable("gui.keepyourbuilding.selection_overlap", overlap.name()).withStyle(ChatFormatting.BOLD),
+                    x, y, 0xFFFF3B30);
+            y += 13;
+            String bounds = "(" + overlap.minX() + "," + overlap.minY() + "," + overlap.minZ() + ") ~ ("
+                    + overlap.maxX() + "," + overlap.maxY() + "," + overlap.maxZ() + ")";
+            graphics.text(this.font,
+                    Component.translatable("gui.keepyourbuilding.selection_overlap_detail", bounds),
+                    x, y, 0xFFFCA5A5);
             return;
         }
 
@@ -569,6 +606,19 @@ public class KybMainScreen extends Screen {
             graphics.text(this.font, Component.translatable("gui.keepyourbuilding.confirm_undo.line1", name), mx + 14, my + 28, 0xFFFFFFFF);
             graphics.textWithWordWrap(this.font, Component.translatable("gui.keepyourbuilding.confirm_undo.line2"), mx + 14, my + 44, mw - 28, 0xFFFDE68A);
             graphics.textWithWordWrap(this.font, Component.translatable("gui.keepyourbuilding.confirm_undo.line3"), mx + 14, my + 86, mw - 28, 0xFF86EFAC);
+        } else if (modalMode == ModalMode.CONFIRM_REVOKE && selectedSchematicId != null) {
+            String name = KybClientState.credentialStore().findBySchematicId(selectedSchematicId)
+                    .map(s -> s.credential().name).orElse(selectedSchematicId);
+            KybPayloads.SchematicStatusView st = KybClientState.statusFor(selectedSchematicId);
+            boolean willUnpack = st != null && st.willUnpackOnRevoke();
+            graphics.centeredText(this.font, Component.translatable("gui.keepyourbuilding.confirm_revoke.title"), mx + mw / 2, my + 10, 0xFFFF5252);
+            graphics.text(this.font, Component.translatable("gui.keepyourbuilding.confirm_revoke.line1", name), mx + 14, my + 28, 0xFFFFFFFF);
+            graphics.textWithWordWrap(this.font,
+                    Component.translatable(willUnpack
+                            ? "gui.keepyourbuilding.confirm_revoke.line2_unpack"
+                            : "gui.keepyourbuilding.confirm_revoke.line2_no_unpack"),
+                    mx + 14, my + 44, mw - 28, 0xFFFDE68A);
+            graphics.textWithWordWrap(this.font, Component.translatable("gui.keepyourbuilding.confirm_revoke.line3"), mx + 14, my + 86, mw - 28, 0xFFFCA5A5);
         }
     }
 
@@ -584,6 +634,8 @@ public class KybMainScreen extends Screen {
             case "USED" -> Component.translatable("gui.keepyourbuilding.status.used");
             case "PLACING" -> Component.translatable("gui.keepyourbuilding.status.placing");
             case "UNDOING" -> Component.translatable("gui.keepyourbuilding.status.undoing");
+            case "REVOKING" -> Component.translatable("gui.keepyourbuilding.status.revoking");
+            case "REVOKED" -> Component.translatable("gui.keepyourbuilding.status.revoked");
             case "NOT_FOUND" -> Component.translatable("gui.keepyourbuilding.status.not_found");
             default -> Component.translatable("gui.keepyourbuilding.status.invalid");
         };
@@ -595,6 +647,7 @@ public class KybMainScreen extends Screen {
         return switch (st.statusCode()) {
             case "UNUSED" -> "OK";
             case "USED" -> "USED";
+            case "REVOKED" -> "REV";
             case "NOT_FOUND" -> "404";
             default -> "ERR";
         };

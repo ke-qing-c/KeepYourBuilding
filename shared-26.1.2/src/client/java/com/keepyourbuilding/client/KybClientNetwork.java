@@ -62,6 +62,12 @@ public final class KybClientNetwork {
         ));
     }
 
+    public static void requestRevoke(ClientCredential cred) {
+        KybCommon.client().sendToServer(new KybPayloads.C2SRevokeSchematicPayload(
+                cred.schematicId, cred.token, cred.signature
+        ));
+    }
+
     public static void handleCredentialIssued(KybPayloads.S2CCredentialIssuedPayload payload) {
         Minecraft.getInstance().execute(() -> {
             KybClientState.ensureInitialized();
@@ -106,6 +112,15 @@ public final class KybClientNetwork {
         });
     }
 
+    public static void handleLockedRegions(KybPayloads.S2CLockedRegionsPayload payload) {
+        Minecraft.getInstance().execute(() -> {
+            KybClientState.updateLockedRegions(payload.dimensionId(), payload.regions());
+            if (Minecraft.getInstance().screen instanceof KybMainScreen screen) {
+                screen.refreshAfterNetwork();
+            }
+        });
+    }
+
     public static void handleOperationResult(KybPayloads.S2COperationResultPayload payload) {
         Minecraft.getInstance().execute(() -> {
             Player player = Minecraft.getInstance().player;
@@ -125,12 +140,17 @@ public final class KybClientNetwork {
                     );
                 }
             }
-            if (payload.success() && ("msg.keepyourbuilding.place_complete".equals(payload.messageKey())
-                    || "msg.keepyourbuilding.undo_complete".equals(payload.messageKey()))) {
-                if ("msg.keepyourbuilding.place_complete".equals(payload.messageKey())) {
+            if (payload.success()) {
+                String k = payload.messageKey();
+                if ("msg.keepyourbuilding.place_complete".equals(k)
+                        || "msg.keepyourbuilding.revoke_complete".equals(k)
+                        || "msg.keepyourbuilding.revoke_unpack_complete".equals(k)
+                        || "msg.keepyourbuilding.save_success".equals(k)) {
                     KybClientState.clearPreview();
+                    requestRefreshAllCredentials();
+                } else if ("msg.keepyourbuilding.undo_complete".equals(k)) {
+                    requestRefreshAllCredentials();
                 }
-                requestRefreshAllCredentials();
             }
         });
     }

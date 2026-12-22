@@ -2,6 +2,7 @@ package com.keepyourbuilding.core.storage;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.keepyourbuilding.core.config.PackOnSaveMode;
 import com.keepyourbuilding.core.crypto.ClientCredential;
 import com.keepyourbuilding.core.crypto.CredentialCrypto;
 import com.keepyourbuilding.core.io.SchematicCodec;
@@ -49,6 +50,7 @@ public final class SchematicRepository {
     private final Map<String, SchematicMetadata> metadataCache = new ConcurrentHashMap<>();
     private final Set<String> undoPresentSet = ConcurrentHashMap.newKeySet();
     private final Map<String, Object> locks = new ConcurrentHashMap<>();
+    private final Object regionLock = new Object();
 
     public record SaveResult(SchematicMetadata metadata, ClientCredential credential, String encodedEnvelope) {
     }
@@ -112,6 +114,9 @@ public final class SchematicRepository {
                     if (meta.state == SchematicState.PLACING || meta.state == SchematicState.UNDOING) {
                         meta.state = undoPresentSet.contains(meta.id) ? SchematicState.USED : SchematicState.UNUSED;
                         writeMetadataAtomic(dir, meta);
+                    } else if (meta.state == SchematicState.REVOKING) {
+                        meta.state = SchematicState.UNUSED;
+                        writeMetadataAtomic(dir, meta);
                     }
                     metadataCache.put(meta.id, meta.copy());
                 } catch (IOException ignored) {
@@ -123,7 +128,7 @@ public final class SchematicRepository {
     public int countByCreator(String creatorUuid) {
         int count = 0;
         for (SchematicMetadata meta : metadataCache.values()) {
-            if (creatorUuid.equals(meta.creatorUuid)) {
+            if (creatorUuid.equals(meta.creatorUuid) && meta.state != SchematicState.REVOKED) {
                 count++;
             }
         }
@@ -144,17 +149,127 @@ public final class SchematicRepository {
         return cached == null ? Optional.empty() : Optional.of(cached.copy());
     }
 
+    public Optional<LockedRegion> findOverlappingRegion(
+            String worldId,
+            String dimensionId,
+            int minX, int minY, int minZ,
+            int maxX, int maxY, int maxZ,
+            long nowMillis
+    ) {
+        if (worldId == null || worldId.isBlank() || dimensionId == null || dimensionId.isBlank()) {
+            return Optional.empty();
+        }
+        for (SchematicMetadata meta : metadataCache.values()) {
+            if (meta.state == SchematicState.REVOKED) {
+                continue;
+            }
+            if (meta.sourceRegionLocked && worldId.equals(meta.sourceWorldId) && dimensionId.equals(meta.sourceDimension)) {
+                if (meta.sourceMinX <= maxX && meta.sourceMaxX >= minX
+                        && meta.sourceMinY <= maxY && meta.sourceMaxY >= minY
+                        && meta.sourceMinZ <= maxZ && meta.sourceMaxZ >= minZ) {
+                    return Optional.of(new LockedRegion(
+                            meta.id, meta.name, meta.creatorName, meta.sourceWorldId, meta.sourceDimension,
+                            meta.sourceMinX, meta.sourceMinY, meta.sourceMinZ,
+                            meta.sourceMaxX, meta.sourceMaxY, meta.sourceMaxZ,
+                            LockedRegion.Kind.SAVED_SOURCE
+                    ));
+                }
+            }
+            if (meta.isUndoWindowOpen(nowMillis)
+                    && undoPresentSet.contains(meta.id)
+                    && worldId.equals(meta.lastPlacedWorldId)
+                    && dimensionId.equals(meta.lastPlacedDimension)
+                    && meta.lastPlacedSizeX > 0 && meta.lastPlacedSizeY > 0 && meta.lastPlacedSizeZ > 0) {
+                int pMaxX = meta.lastPlacedX + meta.lastPlacedSizeX - 1;
+                int pMaxY = meta.lastPlacedY + meta.lastPlacedSizeY - 1;
+                int pMaxZ = meta.lastPlacedZ + meta.lastPlacedSizeZ - 1;
+                if (meta.lastPlacedX <= maxX && pMaxX >= minX
+                        && meta.lastPlacedY <= maxY && pMaxY >= minY
+                        && meta.lastPlacedZ <= maxZ && pMaxZ >= minZ) {
+                    return Optional.of(new LockedRegion(
+                            meta.id, meta.name, meta.lastPlacedByName, meta.lastPlacedWorldId, meta.lastPlacedDimension,
+                            meta.lastPlacedX, meta.lastPlacedY, meta.lastPlacedZ,
+                            pMaxX, pMaxY, pMaxZ,
+                            LockedRegion.Kind.ACTIVE_UNDO
+                    ));
+                }
+            }
+        }
+        return Optional.empty();
+    }
+
+    public List<LockedRegion> listLockedRegions(String worldId, String dimensionIdOrNull, long nowMillis) {
+        if (worldId == null || worldId.isBlank()) {
+            return List.of();
+        }
+        List<LockedRegion> out = new ArrayList<>();
+        for (SchematicMetadata meta : metadataCache.values()) {
+            if (meta.state == SchematicState.REVOKED) {
+                continue;
+            }
+            if (meta.sourceRegionLocked
+                    && worldId.equals(meta.sourceWorldId)
+                    && meta.sourceDimension != null
+                    && (dimensionIdOrNull == null || dimensionIdOrNull.equals(meta.sourceDimension))) {
+                out.add(new LockedRegion(
+                        meta.id, meta.name, meta.creatorName, meta.sourceWorldId, meta.sourceDimension,
+                        meta.sourceMinX, meta.sourceMinY, meta.sourceMinZ,
+                        meta.sourceMaxX, meta.sourceMaxY, meta.sourceMaxZ,
+                        LockedRegion.Kind.SAVED_SOURCE
+                ));
+            }
+            if (meta.isUndoWindowOpen(nowMillis)
+                    && undoPresentSet.contains(meta.id)
+                    && worldId.equals(meta.lastPlacedWorldId)
+                    && meta.lastPlacedDimension != null
+                    && (dimensionIdOrNull == null || dimensionIdOrNull.equals(meta.lastPlacedDimension))
+                    && meta.lastPlacedSizeX > 0 && meta.lastPlacedSizeY > 0 && meta.lastPlacedSizeZ > 0) {
+                out.add(new LockedRegion(
+                        meta.id, meta.name, meta.lastPlacedByName, meta.lastPlacedWorldId, meta.lastPlacedDimension,
+                        meta.lastPlacedX, meta.lastPlacedY, meta.lastPlacedZ,
+                        meta.lastPlacedX + meta.lastPlacedSizeX - 1,
+                        meta.lastPlacedY + meta.lastPlacedSizeY - 1,
+                        meta.lastPlacedZ + meta.lastPlacedSizeZ - 1,
+                        LockedRegion.Kind.ACTIVE_UNDO
+                ));
+            }
+        }
+        return out;
+    }
+
     public SaveResult saveNewSchematic(
             String name,
             String creatorUuid,
             String creatorName,
             SchematicData data
     ) throws IOException {
-        String id = UUID.randomUUID().toString().replace("-", "");
+        return saveNewSchematicInRegion(
+                name, creatorUuid, creatorName, data,
+                null, null, 0, 0, 0, 0, 0, 0,
+                false, PackOnSaveMode.NONE
+        );
+    }
+
+    public SaveResult saveNewSchematicInRegion(
+            String name,
+            String creatorUuid,
+            String creatorName,
+            SchematicData data,
+            String sourceWorldId,
+            String sourceDimension,
+            int minX, int minY, int minZ,
+            int maxX, int maxY, int maxZ,
+            boolean enforceNoOverlap,
+            PackOnSaveMode packMode
+    ) throws IOException {
         long now = System.currentTimeMillis();
+        PackOnSaveMode effectivePackMode = packMode == null ? PackOnSaveMode.NONE : packMode;
+        boolean hasRegion = sourceWorldId != null && !sourceWorldId.isBlank()
+                && sourceDimension != null && !sourceDimension.isBlank();
+
+        String id = UUID.randomUUID().toString().replace("-", "");
         String safeCreator = sanitizeFolder(creatorUuid == null || creatorUuid.isBlank() ? "unknown" : creatorUuid);
         Path dir = schematicsDir.resolve(safeCreator).resolve(id);
-        Files.createDirectories(dir);
 
         String rawToken = CredentialCrypto.generateRawToken();
         String keyHash = CredentialCrypto.sha256Hex(rawToken);
@@ -182,12 +297,39 @@ public final class SchematicRepository {
         meta.keyVersion = 1;
         meta.state = SchematicState.UNUSED;
         meta.hasActiveRevision = false;
+        if (hasRegion) {
+            meta.sourceWorldId = sourceWorldId;
+            meta.sourceDimension = sourceDimension;
+            meta.sourceMinX = Math.min(minX, maxX);
+            meta.sourceMinY = Math.min(minY, maxY);
+            meta.sourceMinZ = Math.min(minZ, maxZ);
+            meta.sourceMaxX = Math.max(minX, maxX);
+            meta.sourceMaxY = Math.max(minY, maxY);
+            meta.sourceMaxZ = Math.max(minZ, maxZ);
+            meta.sourceRegionLocked = true;
+            meta.packModeUsed = effectivePackMode;
+            meta.packedCleared = effectivePackMode != PackOnSaveMode.NONE;
+        }
 
-        synchronized (lockFor(id)) {
-            writeBytesAtomic(dir.resolve(ORIGINAL_FILE), SchematicCodec.encode(data));
-            writeMetadataAtomic(dir, meta);
-            idToDirIndex.put(id, dir);
-            metadataCache.put(id, meta.copy());
+        byte[] encodedData = SchematicCodec.encode(data);
+        synchronized (regionLock) {
+            if (enforceNoOverlap && hasRegion) {
+                Optional<LockedRegion> conflict = findOverlappingRegion(
+                        sourceWorldId, sourceDimension,
+                        meta.sourceMinX, meta.sourceMinY, meta.sourceMinZ,
+                        meta.sourceMaxX, meta.sourceMaxY, meta.sourceMaxZ, now
+                );
+                if (conflict.isPresent()) {
+                    throw new RegionOverlapException(conflict.get());
+                }
+            }
+            Files.createDirectories(dir);
+            synchronized (lockFor(id)) {
+                writeBytesAtomic(dir.resolve(ORIGINAL_FILE), encodedData);
+                writeMetadataAtomic(dir, meta);
+                idToDirIndex.put(id, dir);
+                metadataCache.put(id, meta.copy());
+            }
         }
 
         ClientCredential cred = new ClientCredential(
@@ -199,7 +341,9 @@ public final class SchematicRepository {
         String envelope = CredentialCrypto.encodeEnvelope(cred);
         appendAudit("SAVE", id, creatorName + "(" + creatorUuid + ")",
                 "name=" + meta.name + " size=" + meta.sizeX + "x" + meta.sizeY + "x" + meta.sizeZ
-                        + " nonVanilla=" + meta.nonVanillaBlockCount);
+                        + " nonVanilla=" + meta.nonVanillaBlockCount
+                        + (hasRegion ? " region=" + sourceDimension + ":" + meta.sourceMinX + "," + meta.sourceMinY + "," + meta.sourceMinZ
+                        + ".." + meta.sourceMaxX + "," + meta.sourceMaxY + "," + meta.sourceMaxZ + " pack=" + effectivePackMode : ""));
         return new SaveResult(meta.copy(), cred, envelope);
     }
 
@@ -220,6 +364,9 @@ public final class SchematicRepository {
             SchematicMetadata meta = metadataCache.get(schematicId);
             if (meta == null) {
                 return new VerificationResult(false, "not_found", null, false);
+            }
+            if (meta.state == SchematicState.REVOKED) {
+                return new VerificationResult(false, "revoked", meta.copy(), false);
             }
             if (!CredentialCrypto.verifyTokenHash(rawToken, meta.keyHash)) {
                 return new VerificationResult(false, "invalid_key", null, false);
@@ -311,6 +458,16 @@ public final class SchematicRepository {
             String actorUuid,
             String actorName
     ) throws IOException {
+        return completePlacement(schematicId, undoSnapshot, actorUuid, actorName, null);
+    }
+
+    public SchematicMetadata completePlacement(
+            String schematicId,
+            UndoSnapshotData undoSnapshot,
+            String actorUuid,
+            String actorName,
+            String placedWorldId
+    ) throws IOException {
         Path dir = idToDirIndex.get(schematicId);
         if (dir == null) {
             throw new IOException("Schematic not found: " + schematicId);
@@ -336,10 +493,14 @@ public final class SchematicRepository {
             meta.lastPlacedByName = actorName;
             meta.lastPlacedAt = undoSnapshot != null ? undoSnapshot.placedAtMillis() : System.currentTimeMillis();
             if (undoSnapshot != null) {
+                meta.lastPlacedWorldId = placedWorldId;
                 meta.lastPlacedDimension = undoSnapshot.dimensionId();
                 meta.lastPlacedX = undoSnapshot.originX();
                 meta.lastPlacedY = undoSnapshot.originY();
                 meta.lastPlacedZ = undoSnapshot.originZ();
+                meta.lastPlacedSizeX = undoSnapshot.sizeX();
+                meta.lastPlacedSizeY = undoSnapshot.sizeY();
+                meta.lastPlacedSizeZ = undoSnapshot.sizeZ();
                 meta.lastRotation = undoSnapshot.rotation();
                 meta.lastMirror = undoSnapshot.mirror();
                 meta.lastIgnoreAir = undoSnapshot.ignoreAir();
@@ -449,6 +610,98 @@ public final class SchematicRepository {
                             + " be=" + meta.blockEntityCount
                             + " ent=" + meta.entityCount);
             return meta.copy();
+        }
+    }
+
+    public Optional<SchematicMetadata> beginRevoke(
+            String schematicId,
+            String rawToken,
+            String signature,
+            boolean requireServerSignature,
+            boolean adminBypass
+    ) throws IOException {
+        Path dir = idToDirIndex.get(schematicId);
+        if (dir == null) {
+            return Optional.empty();
+        }
+        synchronized (lockFor(schematicId)) {
+            SchematicMetadata meta = metadataCache.get(schematicId);
+            if (meta == null || meta.state != SchematicState.UNUSED) {
+                return Optional.empty();
+            }
+            if (!adminBypass) {
+                if (!CredentialCrypto.verifyTokenHash(rawToken, meta.keyHash)) {
+                    return Optional.empty();
+                }
+                if (requireServerSignature
+                        && !CredentialCrypto.verifyServerSignature(serverHmacKey, schematicId, rawToken, signature)) {
+                    return Optional.empty();
+                }
+            }
+            meta.state = SchematicState.REVOKING;
+            writeMetadataAtomic(dir, meta);
+            return Optional.of(meta.copy());
+        }
+    }
+
+    public void abortRevoke(String schematicId) throws IOException {
+        Path dir = idToDirIndex.get(schematicId);
+        if (dir == null) {
+            return;
+        }
+        synchronized (lockFor(schematicId)) {
+            SchematicMetadata meta = metadataCache.get(schematicId);
+            if (meta != null && meta.state == SchematicState.REVOKING) {
+                meta.state = SchematicState.UNUSED;
+                writeMetadataAtomic(dir, meta);
+            }
+        }
+    }
+
+    public SchematicMetadata completeRevoke(
+            String schematicId,
+            String actorName,
+            boolean unpackedToSource
+    ) throws IOException {
+        Path dir = idToDirIndex.get(schematicId);
+        if (dir == null) {
+            throw new IOException("Schematic not found: " + schematicId);
+        }
+        synchronized (regionLock) {
+            synchronized (lockFor(schematicId)) {
+                SchematicMetadata meta = metadataCache.get(schematicId);
+                if (meta == null) {
+                    throw new IOException("Schematic metadata missing: " + schematicId);
+                }
+                meta.state = SchematicState.REVOKED;
+                meta.sourceRegionLocked = false;
+                meta.packedCleared = false;
+                meta.keyHash = "";
+                meta.revokedAt = System.currentTimeMillis();
+                meta.revokedByName = actorName;
+                writeMetadataAtomic(dir, meta);
+                appendAudit("REVOKE", schematicId, actorName, "unpackedToSource=" + unpackedToSource);
+                return meta.copy();
+            }
+        }
+    }
+
+    public Optional<SchematicMetadata> adminUnlockRegion(String schematicId, String adminName) throws IOException {
+        Path dir = idToDirIndex.get(schematicId);
+        if (dir == null) {
+            return Optional.empty();
+        }
+        synchronized (regionLock) {
+            synchronized (lockFor(schematicId)) {
+                SchematicMetadata meta = metadataCache.get(schematicId);
+                if (meta == null) {
+                    return Optional.empty();
+                }
+                meta.sourceRegionLocked = false;
+                writeMetadataAtomic(dir, meta);
+                appendAudit("ADMIN_UNLOCK_REGION", schematicId, adminName, "unlocked");
+                return Optional.of(meta.copy());
+            }
         }
     }
 

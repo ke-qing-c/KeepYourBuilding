@@ -1,5 +1,6 @@
 package com.keepyourbuilding.gametest;
 
+import com.keepyourbuilding.core.config.PackOnSaveMode;
 import com.keepyourbuilding.core.crypto.ClientCredential;
 import com.keepyourbuilding.core.crypto.ClientCredentialStore;
 import com.keepyourbuilding.core.crypto.CredentialCrypto;
@@ -8,6 +9,7 @@ import com.keepyourbuilding.core.model.MirrorMode;
 import com.keepyourbuilding.core.model.RotationStep;
 import com.keepyourbuilding.core.model.SchematicData;
 import com.keepyourbuilding.core.model.SchematicTransform;
+import com.keepyourbuilding.core.storage.LockedRegion;
 import com.keepyourbuilding.core.storage.SchematicMetadata;
 import com.keepyourbuilding.core.storage.SchematicRepository;
 import com.keepyourbuilding.core.storage.SchematicState;
@@ -458,6 +460,191 @@ public final class KybGameTestSuite {
                 deleteQuietly(finalTempRoot);
                 if (t instanceof RuntimeException re) throw re;
                 helper.fail("Migration (" + sourceId + " -> " + targetId + ") failed: " + t.getMessage());
+            }
+        });
+    }
+
+    // ==================== TEST 5: PACK-ON-SAVE, OVERLAP LOCK & REVOKE/UNPACK ====================
+
+    public static void runPackOnSaveOverlapAndRevokeUnpack(GameTestHelper helper, String loaderTag) {
+        ServerLevel level = helper.getLevel();
+        KybServerManager mgr = requireManager(helper);
+
+        BlockPos srcOrigin = helper.absolutePos(new BlockPos(1, 1, 1));
+        BlockPos dstOrigin = helper.absolutePos(new BlockPos(9, 1, 1));
+        BlockPos tempSrc = helper.absolutePos(new BlockPos(12, 1, 8));
+        ensureBoxChunksLoaded(level, srcOrigin, 5, 5);
+        ensureBoxChunksLoaded(level, dstOrigin, 3, 3);
+        ensureBoxChunksLoaded(level, tempSrc, 2, 2);
+
+        clearBox(level, srcOrigin, 5, 5, 5);
+        clearBox(level, dstOrigin, 3, 3, 3);
+        clearBox(level, tempSrc, 2, 2, 2);
+
+        buildFixtureStructure(level, srcOrigin, true, "Pack Relic", "PackGuard");
+        level.setBlock(tempSrc, Blocks.EMERALD_BLOCK.defaultBlockState(), Block.UPDATE_CLIENTS);
+
+        String worldA = "world-alpha-" + loaderTag;
+        String worldB = "world-beta-" + loaderTag;
+        Path tempRoot;
+        SchematicRepository repo;
+        ClientCredential cred;
+        try {
+            tempRoot = Files.createTempDirectory("kyb-gt-pack-" + loaderTag + "-");
+            repo = new SchematicRepository(tempRoot.resolve("keepyourbuilding_schematics"));
+        } catch (Exception e) {
+            helper.fail("Pack test temp dir failed: " + e.getMessage());
+            return;
+        }
+
+        KybServerManager.ProgrammaticSaveResult saveRes = mgr.startSaveWithRepo(
+                repo, worldA, "PackTest-" + loaderTag, level,
+                srcOrigin, srcOrigin.offset(4, 3, 4),
+                TEST_PLAYER_UUID.toString(), TEST_PLAYER_NAME,
+                PackOnSaveMode.FULL_CLEAR, true
+        );
+        assertTrue(helper, saveRes.success() && saveRes.saveResult() != null,
+                "Initial FULL_CLEAR save must succeed: " + saveRes.errorReason());
+
+        String schId = saveRes.saveResult().metadata().id;
+        try {
+            cred = CredentialCrypto.decodeEnvelope(saveRes.saveResult().encodedEnvelope());
+        } catch (Exception e) {
+            deleteQuietly(tempRoot);
+            helper.fail("Failed to decode pack credential: " + e.getMessage());
+            return;
+        }
+
+        assertTrue(helper, level.getBlockEntity(srcOrigin.offset(1, 1, 3)) == null,
+                "FULL_CLEAR must clear/remove captured chest BE synchronously on tick 0");
+        AABB srcBox = new AABB(srcOrigin.getX(), srcOrigin.getY(), srcOrigin.getZ(),
+                srcOrigin.getX() + 5, srcOrigin.getY() + 4, srcOrigin.getZ() + 5);
+        assertEq(helper, 0, level.getEntitiesOfClass(ArmorStand.class, srcBox).size(),
+                "FULL_CLEAR must discard captured ArmorStand synchronously on tick 0");
+        assertEq(helper, 0, level.getEntitiesOfClass(ItemEntity.class, srcBox).size(),
+                "FULL_CLEAR tick 0 must leave zero dropped ItemEntities");
+
+        KybServerManager.ProgrammaticSaveResult overlapRes = mgr.startSaveWithRepo(
+                repo, worldA, "OverlapAttempt", level,
+                srcOrigin.offset(2, 0, 2), srcOrigin.offset(6, 3, 6),
+                TEST_PLAYER_UUID.toString(), TEST_PLAYER_NAME,
+                PackOnSaveMode.NONE, true
+        );
+        assertTrue(helper, !overlapRes.success(), "Overlapping save in same world must be rejected");
+        assertEq(helper, "overlap", overlapRes.errorReason(), "Expected overlap rejection reason");
+        assertTrue(helper, overlapRes.conflict() != null && overlapRes.conflict().kind() == LockedRegion.Kind.SAVED_SOURCE,
+                "Conflict kind must be SAVED_SOURCE");
+
+        AtomicInteger stage = new AtomicInteger(0);
+        AtomicBoolean finished = new AtomicBoolean(false);
+        AtomicBoolean tempPlacedOk = new AtomicBoolean(false);
+        String[] tempIdHolder = new String[1];
+        Path finalTempRoot = tempRoot;
+        SchematicRepository finalRepo = repo;
+        ClientCredential finalCred = cred;
+
+        helper.onEachTick(() -> {
+            if (finished.get()) return;
+            try {
+                int s = stage.get();
+                if (s == 0) {
+                    if (mgr.isJobActive(schId)) return;
+
+                    assertEq(helper, Blocks.AIR, level.getBlockState(srcOrigin).getBlock(), "Oak plank floor must be cleared");
+                    assertEq(helper, Blocks.AIR, level.getBlockState(srcOrigin.offset(2, 1, 2)).getBlock(), "Stone bricks must be cleared");
+                    assertEq(helper, Blocks.AIR, level.getBlockState(srcOrigin.offset(1, 1, 1)).getBlock(), "Stairs must be cleared");
+                    assertEq(helper, Blocks.AIR, level.getBlockState(srcOrigin.offset(3, 1, 2)).getBlock(), "Wall torch must be cleared");
+                    assertEq(helper, Blocks.AIR, level.getBlockState(srcOrigin.offset(2, 2, 2)).getBlock(), "Redstone wire must be cleared");
+                    assertEq(helper, Blocks.AIR, level.getBlockState(srcOrigin.offset(1, 1, 3)).getBlock(), "Chest block must be cleared");
+                    assertEq(helper, Blocks.BEDROCK, level.getBlockState(srcOrigin.offset(4, 0, 4)).getBlock(),
+                            "Blacklisted bedrock must remain untouched by FULL_CLEAR");
+                    assertEq(helper, 0, level.getEntitiesOfClass(ItemEntity.class, srcBox).size(),
+                            "FULL_CLEAR must leave zero dropped ItemEntities after batched clear");
+
+                    KybServerManager.ProgrammaticSaveResult diffWorld = mgr.startSaveWithRepo(
+                            finalRepo, worldB, "NewSeasonSameCoords", level,
+                            srcOrigin, srcOrigin.offset(4, 3, 4),
+                            TEST_PLAYER_UUID.toString(), TEST_PLAYER_NAME,
+                            PackOnSaveMode.NONE, true
+                    );
+                    assertTrue(helper, diffWorld.success(), "Same coordinates in a different worldId must be allowed");
+
+                    KybServerManager.ProgrammaticSaveResult tempSave = mgr.startSaveWithRepo(
+                            finalRepo, worldA, "UndoLockFixture", level,
+                            tempSrc, tempSrc,
+                            TEST_PLAYER_UUID.toString(), TEST_PLAYER_NAME,
+                            PackOnSaveMode.NONE, true
+                    );
+                    assertTrue(helper, tempSave.success() && tempSave.saveResult() != null, "Temp fixture save must succeed");
+                    ClientCredential tempCred = CredentialCrypto.decodeEnvelope(tempSave.saveResult().encodedEnvelope());
+                    tempIdHolder[0] = tempCred.schematicId;
+
+                    boolean placed = mgr.startPlacementWithRepo(
+                            finalRepo, worldA, tempCred.schematicId, tempCred.token, tempCred.signature,
+                            level, dstOrigin, RotationStep.NONE, MirrorMode.NONE, false,
+                            TEST_PLAYER_UUID, TEST_PLAYER_NAME
+                    );
+                    assertTrue(helper, placed, "Temp fixture placement at dstOrigin must start");
+                    tempPlacedOk.set(true);
+                    stage.set(1);
+                } else if (s == 1) {
+                    if (mgr.isJobActive(tempIdHolder[0])) return;
+                    assertTrue(helper, tempPlacedOk.get(), "Temp placement flag must be set");
+
+                    KybServerManager.ProgrammaticSaveResult undoOverlap = mgr.startSaveWithRepo(
+                            finalRepo, worldA, "UndoOverlapAttempt", level,
+                            dstOrigin, dstOrigin,
+                            TEST_PLAYER_UUID.toString(), TEST_PLAYER_NAME,
+                            PackOnSaveMode.NONE, true
+                    );
+                    assertTrue(helper, !undoOverlap.success(), "Saving over an active 7-day Undo box must be rejected");
+                    assertEq(helper, "overlap", undoOverlap.errorReason(), "Expected overlap error on active Undo box");
+                    assertTrue(helper, undoOverlap.conflict() != null && undoOverlap.conflict().kind() == LockedRegion.Kind.ACTIVE_UNDO,
+                            "Conflict kind must be ACTIVE_UNDO");
+
+                    boolean revokeStarted = mgr.startRevokeWithRepo(
+                            finalRepo, worldA, schId, finalCred.token, finalCred.signature, TEST_PLAYER_NAME, true);
+                    assertTrue(helper, revokeStarted, "Revoke & unpack must start in same world");
+                    stage.set(2);
+                } else if (s == 2) {
+                    if (mgr.isJobActive(schId)) return;
+
+                    assertEq(helper, Blocks.OAK_PLANKS, level.getBlockState(srcOrigin).getBlock(), "Oak plank floor must be unpacked");
+                    assertEq(helper, Blocks.BEDROCK, level.getBlockState(srcOrigin.offset(4, 0, 4)).getBlock(), "Bedrock must stay bedrock");
+                    verifyPlacedFixture(helper, level, srcOrigin, RotationStep.NONE, MirrorMode.NONE,
+                            64, "Pack Relic", "PackGuard", 90.0f);
+
+                    SchematicMetadata meta = finalRepo.getMetadata(schId).orElseThrow();
+                    assertEq(helper, SchematicState.REVOKED, meta.state, "State must be REVOKED after revoke & unpack");
+                    assertTrue(helper, !meta.sourceRegionLocked, "Region must be unlocked after revoke");
+                    assertTrue(helper, !meta.packedCleared, "packedCleared must be false after unpack");
+
+                    SchematicRepository.VerificationResult oldVerify = finalRepo.verifyCredential(
+                            finalCred.schematicId, finalCred.token, finalCred.signature, true);
+                    assertTrue(helper, !oldVerify.valid(), "Old credential must fail after revoke");
+                    assertEq(helper, "revoked", oldVerify.reason(), "Verification reason must be revoked");
+
+                    SchematicData origData = finalRepo.loadOriginalSchematic(schId);
+                    assertEq(helper, 1, origData.blockEntities().size(), "original.kyb BE must stay preserved on disk");
+                    assertEq(helper, 1, origData.entities().size(), "original.kyb entity must stay preserved on disk");
+
+                    KybServerManager.ProgrammaticSaveResult reSave = mgr.startSaveWithRepo(
+                            finalRepo, worldA, "ResaveAfterRevoke", level,
+                            srcOrigin, srcOrigin.offset(4, 3, 4),
+                            TEST_PLAYER_UUID.toString(), TEST_PLAYER_NAME,
+                            PackOnSaveMode.NONE, true
+                    );
+                    assertTrue(helper, reSave.success(), "Re-save at unlocked region after revoke must succeed: " + reSave.errorReason());
+
+                    finished.set(true);
+                    deleteQuietly(finalTempRoot);
+                    helper.succeed();
+                }
+            } catch (Throwable t) {
+                finished.set(true);
+                deleteQuietly(finalTempRoot);
+                if (t instanceof RuntimeException re) throw re;
+                helper.fail("Pack/Overlap/Revoke test error: " + t.getMessage());
             }
         });
     }

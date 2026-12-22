@@ -16,6 +16,25 @@ public final class KybPayloads {
     public record CredentialCheckEntry(String schematicId, String token, String signature) {
     }
 
+    public record LockedRegionView(
+            String schematicId,
+            String name,
+            String ownerName,
+            int minX,
+            int minY,
+            int minZ,
+            int maxX,
+            int maxY,
+            int maxZ,
+            boolean activeUndo
+    ) {
+        public boolean intersects(int ax0, int ay0, int az0, int ax1, int ay1, int az1) {
+            return minX <= ax1 && maxX >= ax0
+                    && minY <= ay1 && maxY >= ay0
+                    && minZ <= az1 && maxZ >= az0;
+        }
+    }
+
     public record SchematicStatusView(
             String schematicId,
             String name,
@@ -32,7 +51,9 @@ public final class KybPayloads {
             String lastPlacedDimension,
             int lastPlacedX,
             int lastPlacedY,
-            int lastPlacedZ
+            int lastPlacedZ,
+            boolean canRevoke,
+            boolean willUnpackOnRevoke
     ) {
     }
 
@@ -153,6 +174,24 @@ public final class KybPayloads {
         }
     }
 
+    public record C2SRevokeSchematicPayload(String schematicId, String token, String signature) implements CustomPacketPayload {
+        public static final Type<C2SRevokeSchematicPayload> TYPE = new Type<>(KybCommon.id("c2s_revoke_schematic"));
+        public static final StreamCodec<RegistryFriendlyByteBuf, C2SRevokeSchematicPayload> STREAM_CODEC =
+                StreamCodec.of(
+                        (buf, msg) -> {
+                            buf.writeUtf(msg.schematicId, 64);
+                            buf.writeUtf(msg.token, 256);
+                            buf.writeUtf(msg.signature, 256);
+                        },
+                        buf -> new C2SRevokeSchematicPayload(buf.readUtf(64), buf.readUtf(256), buf.readUtf(256))
+                );
+
+        @Override
+        public Type<? extends CustomPacketPayload> type() {
+            return TYPE;
+        }
+    }
+
     public record S2CCredentialIssuedPayload(
             String schematicId,
             String name,
@@ -217,6 +256,8 @@ public final class KybPayloads {
                                 buf.writeInt(v.lastPlacedX());
                                 buf.writeInt(v.lastPlacedY());
                                 buf.writeInt(v.lastPlacedZ());
+                                buf.writeBoolean(v.canRevoke());
+                                buf.writeBoolean(v.willUnpackOnRevoke());
                             }
                         },
                         buf -> {
@@ -244,7 +285,9 @@ public final class KybPayloads {
                                         buf.readUtf(128),
                                         buf.readInt(),
                                         buf.readInt(),
-                                        buf.readInt()
+                                        buf.readInt(),
+                                        buf.readBoolean(),
+                                        buf.readBoolean()
                                 ));
                             }
                             return new S2CCredentialStatusListPayload(allowSaving, allowPlacing, maxX, maxY, maxZ, list);
@@ -313,6 +356,56 @@ public final class KybPayloads {
                                 buf.readUtf(256),
                                 buf.readBoolean()
                         )
+                );
+
+        @Override
+        public Type<? extends CustomPacketPayload> type() {
+            return TYPE;
+        }
+    }
+
+    public record S2CLockedRegionsPayload(String dimensionId, List<LockedRegionView> regions) implements CustomPacketPayload {
+        public static final Type<S2CLockedRegionsPayload> TYPE = new Type<>(KybCommon.id("s2c_locked_regions"));
+        public static final StreamCodec<RegistryFriendlyByteBuf, S2CLockedRegionsPayload> STREAM_CODEC =
+                StreamCodec.of(
+                        (buf, msg) -> {
+                            buf.writeUtf(msg.dimensionId == null ? "" : msg.dimensionId, 128);
+                            int size = Math.min(msg.regions.size(), 512);
+                            buf.writeVarInt(size);
+                            for (int i = 0; i < size; i++) {
+                                LockedRegionView r = msg.regions.get(i);
+                                buf.writeUtf(r.schematicId(), 64);
+                                buf.writeUtf(r.name() == null ? "" : r.name(), 128);
+                                buf.writeUtf(r.ownerName() == null ? "" : r.ownerName(), 64);
+                                buf.writeInt(r.minX());
+                                buf.writeInt(r.minY());
+                                buf.writeInt(r.minZ());
+                                buf.writeInt(r.maxX());
+                                buf.writeInt(r.maxY());
+                                buf.writeInt(r.maxZ());
+                                buf.writeBoolean(r.activeUndo());
+                            }
+                        },
+                        buf -> {
+                            String dim = buf.readUtf(128);
+                            int size = Math.min(buf.readVarInt(), 512);
+                            List<LockedRegionView> list = new ArrayList<>(size);
+                            for (int i = 0; i < size; i++) {
+                                list.add(new LockedRegionView(
+                                        buf.readUtf(64),
+                                        buf.readUtf(128),
+                                        buf.readUtf(64),
+                                        buf.readInt(),
+                                        buf.readInt(),
+                                        buf.readInt(),
+                                        buf.readInt(),
+                                        buf.readInt(),
+                                        buf.readInt(),
+                                        buf.readBoolean()
+                                ));
+                            }
+                            return new S2CLockedRegionsPayload(dim, list);
+                        }
                 );
 
         @Override

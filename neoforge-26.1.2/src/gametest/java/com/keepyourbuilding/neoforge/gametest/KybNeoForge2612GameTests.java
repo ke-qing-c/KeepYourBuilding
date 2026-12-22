@@ -25,6 +25,8 @@ public final class KybNeoForge2612GameTests {
                 () -> helper -> KybGameTestSuite.runVerifyMigratedArchive(helper, "neoforge-1.21.1", "neoforge-26.1.2"));
         TEST_FUNCTIONS.register("export_migration_archive",
                 () -> helper -> KybGameTestSuite.runExportMigrationArchive(helper, "neoforge-26.1.2"));
+        TEST_FUNCTIONS.register("pack_on_save_overlap_and_revoke_unpack",
+                () -> helper -> KybGameTestSuite.runPackOnSaveOverlapAndRevokeUnpack(helper, "neoforge-26.1.2"));
     }
 
     public KybNeoForge2612GameTests(IEventBus modEventBus) {

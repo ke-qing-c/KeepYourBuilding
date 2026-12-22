@@ -747,6 +747,60 @@ public final class WorldSchematicEngine {
         }
     }
 
+    public static void clearBlockEntityContentOnly(ServerLevel level, BlockPos pos) {
+        if (!level.getBlockState(pos).hasBlockEntity()) {
+            return;
+        }
+        BlockEntity be = level.getBlockEntity(pos);
+        if (be != null) {
+            if (be instanceof Clearable clearable) {
+                clearable.clearContent();
+            }
+            be.setChanged();
+            BlockState st = level.getBlockState(pos);
+            level.sendBlockUpdated(pos, st, st, Block.UPDATE_CLIENTS);
+        }
+    }
+
+    public static void clearCapturedBlockEntitiesImmediately(
+            ServerLevel level, BlockPos origin, SchematicData data, boolean removeBlockEntity
+    ) {
+        for (BlockEntityRecord beRec : data.blockEntities()) {
+            BlockPos pos = origin.offset(beRec.x(), beRec.y(), beRec.z());
+            if (removeBlockEntity) {
+                clearBlockEntitySafely(level, pos);
+                if (level.getBlockState(pos).hasBlockEntity()) {
+                    level.setBlock(pos, Blocks.AIR.defaultBlockState(), PLACE_FLAGS);
+                }
+            } else {
+                clearBlockEntityContentOnly(level, pos);
+            }
+        }
+    }
+
+    public static void discardCapturedNonPlayerEntitiesInBox(
+            ServerLevel level, BlockPos origin, int sizeX, int sizeY, int sizeZ, ServerConfig config
+    ) {
+        if (config != null && !config.preserveEntities) {
+            return;
+        }
+        AABB box = new AABB(
+                origin.getX(), origin.getY(), origin.getZ(),
+                origin.getX() + sizeX, origin.getY() + sizeY, origin.getZ() + sizeZ
+        );
+        List<Entity> entities = level.getEntitiesOfClass(Entity.class, box, e -> !(e instanceof Player) && e.isAlive());
+        for (Entity entity : entities) {
+            Identifier entKey = BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType());
+            if (entKey == null || (config != null && config.blacklistedEntitySet.contains(entKey.toString()))) {
+                continue;
+            }
+            if (entity instanceof Clearable clearable) {
+                clearable.clearContent();
+            }
+            entity.discard();
+        }
+    }
+
     public static void discardNonPlayerEntitiesInBox(ServerLevel level, BlockPos origin, int sizeX, int sizeY, int sizeZ) {
         AABB box = new AABB(
                 origin.getX(), origin.getY(), origin.getZ(),

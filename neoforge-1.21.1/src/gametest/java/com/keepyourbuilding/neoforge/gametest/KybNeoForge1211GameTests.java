@@ -31,4 +31,9 @@ public final class KybNeoForge1211GameTests {
     public static void exportMigrationArchive(GameTestHelper helper) {
         KybGameTestSuite.runExportMigrationArchive(helper, "neoforge-1.21.1");
     }
+
+    @GameTest(template = "arena_16x8x16", templateNamespace = "keepyourbuilding_gametest", timeoutTicks = 200)
+    public static void packOnSaveOverlapAndRevokeUnpack(GameTestHelper helper) {
+        KybGameTestSuite.runPackOnSaveOverlapAndRevokeUnpack(helper, "neoforge-1.21.1");
+    }
 }

@@ -165,5 +165,10 @@ public final class KeepYourBuildingNeoForgeClient {
         public void onOperationResult(KybPayloads.S2COperationResultPayload payload) {
             KeepYourBuildingNeoForgeClient.onOperationResult(payload);
         }
+
+        @Override
+        public void onLockedRegions(KybPayloads.S2CLockedRegionsPayload payload) {
+            KybClientNetwork.handleLockedRegions(payload);
+        }
     }
 }

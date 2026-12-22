@@ -1,5 +1,6 @@
 package com.keepyourbuilding.core;
 
+import com.keepyourbuilding.core.config.PackOnSaveMode;
 import com.keepyourbuilding.core.config.ServerConfig;
 import com.keepyourbuilding.core.crypto.ClientCredential;
 import com.keepyourbuilding.core.crypto.ClientCredentialStore;
@@ -17,6 +18,8 @@ import com.keepyourbuilding.core.model.UndoSnapshotData;
 import com.keepyourbuilding.core.model.VoxelOpList;
 import com.keepyourbuilding.core.net.ChunkedTransfer;
 import com.keepyourbuilding.core.net.PreviewCache;
+import com.keepyourbuilding.core.storage.LockedRegion;
+import com.keepyourbuilding.core.storage.RegionOverlapException;
 import com.keepyourbuilding.core.storage.SchematicMetadata;
 import com.keepyourbuilding.core.storage.SchematicRepository;
 import com.keepyourbuilding.core.storage.SchematicState;
@@ -303,5 +306,96 @@ class CoreModuleTest {
         assertSame(a, cache.get("id1:false:0"));
         cache.invalidateByPrefix("id1");
         assertNull(cache.get("id1:false:0"));
+    }
+
+    @Test
+    void regionOverlapLockActiveUndoAndRevokeLifecycle(@TempDir Path tempDir) throws IOException {
+        SchematicRepository repo = new SchematicRepository(tempDir.resolve("repo"));
+        SchematicData data = new SchematicData(
+                3955, "1.21.1", 5, 4, 5,
+                List.of(BlockStateEntry.air(), new BlockStateEntry("minecraft:oak_planks", Map.of())),
+                new int[5 * 4 * 5], List.of(), List.of()
+        );
+
+        // Save region A in world1 / overworld at (0,64,0)..(4,67,4)
+        SchematicRepository.SaveResult a = repo.saveNewSchematicInRegion(
+                "HouseA", "u1", "Alice", data,
+                "world1", "minecraft:overworld", 0, 64, 0, 4, 67, 4,
+                true, PackOnSaveMode.FULL_CLEAR
+        );
+        assertTrue(a.metadata().sourceRegionLocked);
+        assertTrue(a.metadata().packedCleared);
+        assertEquals(PackOnSaveMode.FULL_CLEAR, a.metadata().packModeUsed);
+
+        // Overlapping corner (4,67,4) in same world+dimension MUST fail
+        RegionOverlapException ex = assertThrows(RegionOverlapException.class, () -> repo.saveNewSchematicInRegion(
+                "HouseB", "u2", "Bob", data,
+                "world1", "minecraft:overworld", 4, 67, 4, 8, 70, 8,
+                true, PackOnSaveMode.FULL_CLEAR
+        ));
+        assertEquals(a.metadata().id, ex.conflict().schematicId());
+        assertEquals(LockedRegion.Kind.SAVED_SOURCE, ex.conflict().kind());
+
+        // Same coords in a DIFFERENT world (next season!) or DIFFERENT dimension MUST succeed
+        SchematicRepository.SaveResult season2 = repo.saveNewSchematicInRegion(
+                "HouseA-S2", "u1", "Alice", data,
+                "world2", "minecraft:overworld", 0, 64, 0, 4, 67, 4,
+                true, PackOnSaveMode.FULL_CLEAR
+        );
+        assertTrue(season2.metadata().sourceRegionLocked);
+        repo.saveNewSchematicInRegion(
+                "HouseA-Nether", "u1", "Alice", data,
+                "world1", "minecraft:the_nether", 0, 64, 0, 4, 67, 4,
+                true, PackOnSaveMode.FULL_CLEAR
+        );
+
+        // Place season2 at (20,64,20) in world1 with open 7-day Undo window -> locks (20..24, 64..67, 20..24)
+        assertTrue(repo.beginPlacement(season2.metadata().id, season2.credential().token, season2.credential().signature, true));
+        long now = System.currentTimeMillis();
+        UndoSnapshotData snap = new UndoSnapshotData(
+                season2.metadata().id, 3955, "1.21.1", "minecraft:overworld",
+                20, 64, 20, 5, 4, 5, RotationStep.NONE, MirrorMode.NONE, false,
+                now, now + 7 * KybConstants.MILLIS_PER_DAY,
+                "u1", "Alice",
+                List.of(BlockStateEntry.air()), new int[5 * 4 * 5], new byte[13], List.of(), List.of()
+        );
+        repo.completePlacement(season2.metadata().id, snap, "u1", "Alice", "world1");
+        RegionOverlapException undoEx = assertThrows(RegionOverlapException.class, () -> repo.saveNewSchematicInRegion(
+                "OverlapUndo", "u2", "Bob", data,
+                "world1", "minecraft:overworld", 22, 65, 22, 26, 68, 26,
+                true, PackOnSaveMode.FULL_CLEAR
+        ));
+        assertEquals(LockedRegion.Kind.ACTIVE_UNDO, undoEx.conflict().kind());
+
+        // Revoke HouseA -> invalidates key, unlocks region, preserves original.kyb, frees creator quota
+        assertEquals(3, repo.countByCreator("u1"));
+        assertTrue(repo.beginRevoke(a.metadata().id, a.credential().token, a.credential().signature, true, false).isPresent());
+        SchematicMetadata revoked = repo.completeRevoke(a.metadata().id, "Alice", true);
+        assertEquals(SchematicState.REVOKED, revoked.state);
+        assertFalse(revoked.sourceRegionLocked);
+        assertEquals(2, repo.countByCreator("u1"));
+        SchematicRepository.VerificationResult ver = repo.verifyCredential(
+                a.metadata().id, a.credential().token, a.credential().signature, true);
+        assertFalse(ver.valid());
+        assertEquals("revoked", ver.reason());
+        assertNotNull(repo.loadOriginalSchematic(a.metadata().id));
+
+        // Re-saving at (0,64,0)..(4,67,4) in world1 MUST now succeed!
+        SchematicRepository.SaveResult resaved = repo.saveNewSchematicInRegion(
+                "HouseA-Fixed", "u1", "Alice", data,
+                "world1", "minecraft:overworld", 0, 64, 0, 4, 67, 4,
+                true, PackOnSaveMode.FULL_CLEAR
+        );
+        assertTrue(resaved.metadata().sourceRegionLocked);
+
+        // adminUnlockRegion releases lock without revoking key
+        SchematicMetadata unlocked = repo.adminUnlockRegion(resaved.metadata().id, "Admin").orElseThrow();
+        assertFalse(unlocked.sourceRegionLocked);
+        assertTrue(repo.verifyCredential(resaved.metadata().id, resaved.credential().token, resaved.credential().signature, true).valid());
+        repo.saveNewSchematicInRegion(
+                "AfterUnlock", "u2", "Bob", data,
+                "world1", "minecraft:overworld", 0, 64, 0, 4, 67, 4,
+                true, PackOnSaveMode.NONE
+        );
     }
 }

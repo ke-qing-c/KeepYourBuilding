@@ -4,5 +4,7 @@ public enum SchematicState {
     UNUSED,
     PLACING,
     USED,
-    UNDOING
+    UNDOING,
+    REVOKING,
+    REVOKED
 }

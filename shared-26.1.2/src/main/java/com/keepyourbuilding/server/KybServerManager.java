@@ -1,6 +1,7 @@
 package com.keepyourbuilding.server;
 
 import com.keepyourbuilding.KybCommon;
+import com.keepyourbuilding.core.config.PackOnSaveMode;
 import com.keepyourbuilding.core.config.ServerConfig;
 import com.keepyourbuilding.core.io.SchematicCodec;
 import com.keepyourbuilding.core.model.BlockEntityRecord;
@@ -14,6 +15,8 @@ import com.keepyourbuilding.core.model.UndoSnapshotData;
 import com.keepyourbuilding.core.model.VoxelOpList;
 import com.keepyourbuilding.core.net.ChunkedTransfer;
 import com.keepyourbuilding.core.net.PreviewCache;
+import com.keepyourbuilding.core.storage.LockedRegion;
+import com.keepyourbuilding.core.storage.RegionOverlapException;
 import com.keepyourbuilding.core.storage.SchematicMetadata;
 import com.keepyourbuilding.core.storage.SchematicRepository;
 import com.keepyourbuilding.core.storage.SchematicState;
@@ -32,8 +35,11 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.storage.LevelResource;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -52,9 +58,18 @@ public final class KybServerManager {
 
     private final MinecraftServer server;
     private final Path configFile;
+    private final String worldId;
     private ServerConfig config;
     private SchematicRepository repository;
     private Set<Block> protectedTargetBlocks;
+
+    public record ProgrammaticSaveResult(
+            boolean success,
+            String errorReason,
+            SchematicRepository.SaveResult saveResult,
+            LockedRegion conflict
+    ) {
+    }
 
     private final PreviewCache previewCache = new PreviewCache(8, 8L * 1024 * 1024);
     private final Map<String, ActiveJob> activeJobs = new ConcurrentHashMap<>();
@@ -67,11 +82,26 @@ public final class KybServerManager {
     private KybServerManager(MinecraftServer server) throws IOException {
         this.server = server;
         this.configFile = KybCommon.platform().getConfigDir().resolve(KybCommon.MOD_ID).resolve("server.json");
+        this.worldId = loadOrCreateWorldId(server);
         this.config = ServerConfig.loadOrCreate(this.configFile);
         this.protectedTargetBlocks = WorldSchematicEngine.resolveBlockIdentitySet(this.config.protectedTargetBlockSet);
         Path storageRoot = this.config.resolveStoragePath(KybCommon.platform().getServerRootDir(server));
         this.repository = new SchematicRepository(storageRoot);
-        KybCommon.LOGGER.info("KeepYourBuilding (26.1.2) initialized. Storage folder: {}", storageRoot);
+        KybCommon.LOGGER.info("KeepYourBuilding (26.1.2) initialized. worldId={}, Storage folder: {}", this.worldId, storageRoot);
+    }
+
+    private static String loadOrCreateWorldId(MinecraftServer server) throws IOException {
+        Path idFile = server.getWorldPath(LevelResource.ROOT).resolve("data").resolve("keepyourbuilding_world.id");
+        if (Files.exists(idFile)) {
+            String existing = Files.readString(idFile, StandardCharsets.UTF_8).trim();
+            if (!existing.isEmpty()) {
+                return existing;
+            }
+        }
+        Files.createDirectories(idFile.getParent());
+        String generated = UUID.randomUUID().toString();
+        Files.writeString(idFile, generated, StandardCharsets.UTF_8);
+        return generated;
     }
 
     public static synchronized void onServerStarted(MinecraftServer server) {
@@ -100,6 +130,47 @@ public final class KybServerManager {
 
     public SchematicRepository repository() {
         return repository;
+    }
+
+    public String worldId() {
+        return worldId;
+    }
+
+    public void sendLockedRegionsToPlayer(ServerPlayer player) {
+        if (player == null) {
+            return;
+        }
+        String dimId = player.level().dimension().identifier().toString();
+        KybCommon.platform().sendToPlayer(player, buildLockedRegionsPayload(dimId));
+    }
+
+    public void broadcastLockedRegionsInDimension(String dimId) {
+        if (dimId == null || dimId.isBlank()) {
+            return;
+        }
+        KybPayloads.S2CLockedRegionsPayload pkt = buildLockedRegionsPayload(dimId);
+        for (ServerPlayer p : server.getPlayerList().getPlayers()) {
+            if (dimId.equals(p.level().dimension().identifier().toString())) {
+                KybCommon.platform().sendToPlayer(p, pkt);
+            }
+        }
+    }
+
+    private KybPayloads.S2CLockedRegionsPayload buildLockedRegionsPayload(String dimId) {
+        List<LockedRegion> locked = repository.listLockedRegions(worldId, dimId, System.currentTimeMillis());
+        List<KybPayloads.LockedRegionView> views = new ArrayList<>(Math.min(locked.size(), 512));
+        for (LockedRegion r : locked) {
+            if (views.size() >= 512) {
+                break;
+            }
+            views.add(new KybPayloads.LockedRegionView(
+                    r.schematicId(), r.name(), r.ownerName(),
+                    r.minX(), r.minY(), r.minZ(),
+                    r.maxX(), r.maxY(), r.maxZ(),
+                    r.kind() == LockedRegion.Kind.ACTIVE_UNDO
+            ));
+        }
+        return new KybPayloads.S2CLockedRegionsPayload(dimId, views);
     }
 
     public void invalidatePreviewCache(String schematicId) {
@@ -142,6 +213,7 @@ public final class KybServerManager {
                 try {
                     entry.getValue().targetRepo().abortPlacement(entry.getKey());
                     entry.getValue().targetRepo().abortUndo(entry.getKey());
+                    entry.getValue().targetRepo().abortRevoke(entry.getKey());
                 } catch (IOException ignored) {
                 }
             }
@@ -184,6 +256,7 @@ public final class KybServerManager {
             return;
         }
 
+        String dimId = level.dimension().identifier().toString();
         try {
             if (config.maxSchematicsPerPlayer > 0) {
                 int currentCount = repository.countByCreator(player.getStringUUID());
@@ -193,14 +266,35 @@ public final class KybServerManager {
                     return;
                 }
             }
+            if (config.preventOverlappingSelections) {
+                Optional<LockedRegion> overlap = repository.findOverlappingRegion(
+                        worldId, dimId, minX, minY, minZ, maxX, maxY, maxZ, System.currentTimeMillis());
+                if (overlap.isPresent()) {
+                    LockedRegion c = overlap.get();
+                    sendResult(player, false, "msg.keepyourbuilding.save_overlap", c.name(), c.formatBounds(), false);
+                    sendLockedRegionsToPlayer(player);
+                    return;
+                }
+            }
 
+            PackOnSaveMode effectivePackMode = config.packOnSaveMode == null ? PackOnSaveMode.FULL_CLEAR : config.packOnSaveMode;
             WorldSchematicEngine.CaptureResult captured = WorldSchematicEngine.captureRegion(level, p1, p2, config, null);
-            SchematicRepository.SaveResult saved = repository.saveNewSchematic(
+            SchematicRepository.SaveResult saved = repository.saveNewSchematicInRegion(
                     payload.name(),
                     player.getStringUUID(),
                     player.getGameProfile().name(),
-                    captured.data()
+                    captured.data(),
+                    worldId,
+                    dimId,
+                    minX, minY, minZ,
+                    maxX, maxY, maxZ,
+                    config.preventOverlappingSelections,
+                    effectivePackMode
             );
+
+            executePackOnSave(repository, saved.metadata().id, level,
+                    new BlockPos(minX, minY, minZ), captured.data(), effectivePackMode, player.getUUID());
+            broadcastLockedRegionsInDimension(dimId);
 
             KybCommon.platform().sendToPlayer(player, new KybPayloads.S2CCredentialIssuedPayload(
                     saved.metadata().id,
@@ -213,9 +307,102 @@ public final class KybServerManager {
                     saved.metadata().name,
                     String.valueOf(captured.skippedBlacklistedBlocks()),
                     saved.metadata().hasNonVanillaBlocks);
+        } catch (RegionOverlapException e) {
+            LockedRegion c = e.conflict();
+            sendResult(player, false, "msg.keepyourbuilding.save_overlap", c.name(), c.formatBounds(), false);
+            sendLockedRegionsToPlayer(player);
         } catch (Exception e) {
             KybCommon.LOGGER.error("Failed to save schematic for {}", player.getGameProfile().name(), e);
             sendResult(player, false, "msg.keepyourbuilding.save_failed", e.getMessage(), "", false);
+        }
+    }
+
+    private void executePackOnSave(
+            SchematicRepository targetRepo,
+            String schematicId,
+            ServerLevel level,
+            BlockPos origin,
+            SchematicData data,
+            PackOnSaveMode mode,
+            UUID notifyPlayerUuid
+    ) {
+        if (mode == null || mode == PackOnSaveMode.NONE) {
+            return;
+        }
+        if (mode == PackOnSaveMode.CLEAR_CONTAINERS_AND_ENTITIES) {
+            WorldSchematicEngine.clearCapturedBlockEntitiesImmediately(level, origin, data, false);
+            WorldSchematicEngine.discardCapturedNonPlayerEntitiesInBox(
+                    level, origin, data.sizeX(), data.sizeY(), data.sizeZ(), config);
+            return;
+        }
+        WorldSchematicEngine.clearCapturedBlockEntitiesImmediately(level, origin, data, true);
+        WorldSchematicEngine.discardCapturedNonPlayerEntitiesInBox(
+                level, origin, data.sizeX(), data.sizeY(), data.sizeZ(), config);
+        if (data.nonAirBlockCount() > 0) {
+            activeJobs.put(schematicId, new PackClearJob(targetRepo, schematicId, level, origin, data, notifyPlayerUuid));
+        }
+    }
+
+    public ProgrammaticSaveResult startSaveWithRepo(
+            SchematicRepository targetRepo,
+            String targetWorldId,
+            String name,
+            ServerLevel level,
+            BlockPos p1,
+            BlockPos p2,
+            String creatorUuid,
+            String creatorName,
+            PackOnSaveMode packModeOverride,
+            boolean enforceNoOverlap
+    ) {
+        int minX = Math.min(p1.getX(), p2.getX());
+        int minY = Math.min(p1.getY(), p2.getY());
+        int minZ = Math.min(p1.getZ(), p2.getZ());
+        int maxX = Math.max(p1.getX(), p2.getX());
+        int maxY = Math.max(p1.getY(), p2.getY());
+        int maxZ = Math.max(p1.getZ(), p2.getZ());
+        int sizeX = maxX - minX + 1;
+        int sizeY = maxY - minY + 1;
+        int sizeZ = maxZ - minZ + 1;
+        if (sizeX > config.maxSizeX || sizeZ > config.maxSizeZ || sizeY > config.maxSizeY) {
+            return new ProgrammaticSaveResult(false, "size_exceeded", null, null);
+        }
+        if (minY < level.getMinY() || maxY > level.getMaxY()) {
+            return new ProgrammaticSaveResult(false, "out_of_world_height", null, null);
+        }
+        if (!WorldSchematicEngine.areAllChunksLoaded(level, minX, minZ, maxX, maxZ)) {
+            return new ProgrammaticSaveResult(false, "chunks_unloaded", null, null);
+        }
+        String dimId = level.dimension().identifier().toString();
+        String effWorldId = (targetWorldId == null || targetWorldId.isBlank()) ? this.worldId : targetWorldId;
+        PackOnSaveMode effectivePackMode = packModeOverride != null
+                ? packModeOverride
+                : (config.packOnSaveMode == null ? PackOnSaveMode.FULL_CLEAR : config.packOnSaveMode);
+        try {
+            if (enforceNoOverlap) {
+                Optional<LockedRegion> overlap = targetRepo.findOverlappingRegion(
+                        effWorldId, dimId, minX, minY, minZ, maxX, maxY, maxZ, System.currentTimeMillis());
+                if (overlap.isPresent()) {
+                    return new ProgrammaticSaveResult(false, "overlap", null, overlap.get());
+                }
+            }
+            WorldSchematicEngine.CaptureResult captured = WorldSchematicEngine.captureRegion(level, p1, p2, config, null);
+            SchematicRepository.SaveResult saved = targetRepo.saveNewSchematicInRegion(
+                    name, creatorUuid, creatorName, captured.data(),
+                    effWorldId, dimId, minX, minY, minZ, maxX, maxY, maxZ,
+                    enforceNoOverlap, effectivePackMode
+            );
+            executePackOnSave(targetRepo, saved.metadata().id, level,
+                    new BlockPos(minX, minY, minZ), captured.data(), effectivePackMode, null);
+            if (this.worldId.equals(effWorldId)) {
+                broadcastLockedRegionsInDimension(dimId);
+            }
+            return new ProgrammaticSaveResult(true, "ok", saved, null);
+        } catch (RegionOverlapException e) {
+            return new ProgrammaticSaveResult(false, "overlap", null, e.conflict());
+        } catch (Exception e) {
+            KybCommon.LOGGER.error("Failed programmatic save {}", name, e);
+            return new ProgrammaticSaveResult(false, "error:" + e.getMessage(), null, null);
         }
     }
 
@@ -226,21 +413,42 @@ public final class KybServerManager {
             SchematicRepository.VerificationResult res = repository.verifyCredential(
                     entry.schematicId(), entry.token(), entry.signature(), config.requireServerSignature);
             if (!res.valid() || res.metadata() == null) {
-                views.add(new KybPayloads.SchematicStatusView(
-                        entry.schematicId(), "", "",
-                        "not_found".equals(res.reason()) ? "NOT_FOUND" : "INVALID",
-                        0, 0, 0, false, 0, false, false, 0L, "", 0, 0, 0
-                ));
+                if ("revoked".equals(res.reason()) && res.metadata() != null) {
+                    SchematicMetadata m = res.metadata();
+                    views.add(new KybPayloads.SchematicStatusView(
+                            m.id, m.name, m.creatorName, "REVOKED",
+                            m.sizeX, m.sizeY, m.sizeZ,
+                            m.hasNonVanillaBlocks, m.nonVanillaBlockCount,
+                            m.hasActiveRevision, false, 0L,
+                            m.lastPlacedDimension == null ? "" : m.lastPlacedDimension,
+                            m.lastPlacedX, m.lastPlacedY, m.lastPlacedZ,
+                            false, false
+                    ));
+                } else {
+                    views.add(new KybPayloads.SchematicStatusView(
+                            entry.schematicId(), "", "",
+                            "not_found".equals(res.reason()) ? "NOT_FOUND" : "INVALID",
+                            0, 0, 0, false, 0, false, false, 0L, "", 0, 0, 0,
+                            false, false
+                    ));
+                }
             } else {
                 SchematicMetadata m = res.metadata();
                 boolean undoable = res.undoSnapshotPresent() && m.isUndoWindowOpen(now);
+                boolean canRevoke = config.allowPlayerRevokeUnused && m.state == SchematicState.UNUSED;
+                boolean dimsMatch = !m.hasActiveRevision
+                        || (m.sizeX == (m.sourceMaxX - m.sourceMinX + 1)
+                        && m.sizeY == (m.sourceMaxY - m.sourceMinY + 1)
+                        && m.sizeZ == (m.sourceMaxZ - m.sourceMinZ + 1));
+                boolean willUnpack = canRevoke && m.packedCleared && worldId.equals(m.sourceWorldId) && dimsMatch;
                 views.add(new KybPayloads.SchematicStatusView(
                         m.id, m.name, m.creatorName, m.state.name(),
                         m.sizeX, m.sizeY, m.sizeZ,
                         m.hasNonVanillaBlocks, m.nonVanillaBlockCount,
                         m.hasActiveRevision, undoable, m.undoDeadline,
                         m.lastPlacedDimension == null ? "" : m.lastPlacedDimension,
-                        m.lastPlacedX, m.lastPlacedY, m.lastPlacedZ
+                        m.lastPlacedX, m.lastPlacedY, m.lastPlacedZ,
+                        canRevoke, willUnpack
                 ));
             }
         }
@@ -249,6 +457,7 @@ public final class KybServerManager {
                 config.maxSizeX, config.maxSizeY, config.maxSizeZ,
                 views
         ));
+        sendLockedRegionsToPlayer(player);
     }
 
     public void handleRequestPreview(ServerPlayer player, KybPayloads.C2SRequestPreviewPayload payload) {
@@ -326,7 +535,7 @@ public final class KybServerManager {
             }
 
             PlacementJob job = new PlacementJob(
-                    repository, payload.schematicId(), verify.metadata().name, level, player.getUUID(),
+                    repository, this.worldId, payload.schematicId(), verify.metadata().name, level, player.getUUID(),
                     player.getGameProfile().name(), data, origin, rotation, mirror, payload.ignoreAir()
             );
             activeJobs.put(payload.schematicId(), job);
@@ -346,9 +555,129 @@ public final class KybServerManager {
         startUndoInternal(repository, payload.schematicId(), payload.token(), payload.signature(), false, player.getUUID(), player.getGameProfile().name());
     }
 
+    public void handleRevokeRequest(ServerPlayer player, KybPayloads.C2SRevokeSchematicPayload payload) {
+        if (!config.allowPlayerRevokeUnused) {
+            sendResult(player, false, "msg.keepyourbuilding.revoke_disabled", "", "", false);
+            return;
+        }
+        startRevokeInternal(repository, this.worldId, payload.schematicId(), payload.token(), payload.signature(),
+                false, true, player.getUUID(), player.getGameProfile().name());
+    }
+
     public boolean adminForceUndo(String schematicId, ServerPlayer requesterOrNull, String actorName) {
         return startUndoInternal(repository, schematicId, "", "", true,
                 requesterOrNull == null ? null : requesterOrNull.getUUID(), actorName);
+    }
+
+    public boolean adminForceRevoke(String schematicId, ServerPlayer requesterOrNull, String actorName, boolean unpackIfPossible) {
+        return startRevokeInternal(repository, this.worldId, schematicId, "", "",
+                true, unpackIfPossible, requesterOrNull == null ? null : requesterOrNull.getUUID(), actorName);
+    }
+
+    public boolean startRevokeWithRepo(
+            SchematicRepository targetRepo,
+            String targetWorldId,
+            String schematicId,
+            String token,
+            String signature,
+            String actorName,
+            boolean unpackIfPossible
+    ) {
+        return startRevokeInternal(targetRepo, targetWorldId, schematicId, token, signature,
+                false, unpackIfPossible, null, actorName);
+    }
+
+    private boolean startRevokeInternal(
+            SchematicRepository targetRepo,
+            String targetWorldId,
+            String schematicId,
+            String token,
+            String signature,
+            boolean adminBypass,
+            boolean unpackIfPossible,
+            UUID notifyPlayerUuid,
+            String actorName
+    ) {
+        ServerPlayer player = notifyPlayerUuid == null ? null : server.getPlayerList().getPlayer(notifyPlayerUuid);
+        if (activeJobs.containsKey(schematicId)) {
+            if (player != null) sendResult(player, false, "msg.keepyourbuilding.busy", "", "", false);
+            return false;
+        }
+        try {
+            Optional<SchematicMetadata> metaOpt = targetRepo.beginRevoke(
+                    schematicId, token, signature, config.requireServerSignature, adminBypass);
+            if (metaOpt.isEmpty()) {
+                if (player != null) sendResult(player, false, "msg.keepyourbuilding.revoke_unavailable", "", "", false);
+                return false;
+            }
+            SchematicMetadata meta = metaOpt.get();
+            String effWorldId = (targetWorldId == null || targetWorldId.isBlank()) ? this.worldId : targetWorldId;
+            boolean shouldUnpack = unpackIfPossible
+                    && meta.packedCleared
+                    && effWorldId.equals(meta.sourceWorldId)
+                    && meta.sourceDimension != null
+                    && !meta.sourceDimension.isBlank();
+
+            if (shouldUnpack) {
+                Identifier dimRl = Identifier.tryParse(meta.sourceDimension);
+                ServerLevel targetLevel = dimRl == null ? null : server.getLevel(ResourceKey.create(Registries.DIMENSION, dimRl));
+                if (targetLevel == null) {
+                    targetRepo.abortRevoke(schematicId);
+                    if (player != null) {
+                        sendResult(player, false, "msg.keepyourbuilding.undo_dimension_missing", meta.sourceDimension, "", false);
+                    }
+                    return false;
+                }
+                if (!WorldSchematicEngine.areAllChunksLoaded(targetLevel,
+                        meta.sourceMinX, meta.sourceMinZ, meta.sourceMaxX, meta.sourceMaxZ)) {
+                    targetRepo.abortRevoke(schematicId);
+                    if (player != null) {
+                        sendResult(player, false, "msg.keepyourbuilding.chunks_unloaded", "", "", false);
+                    }
+                    return false;
+                }
+                SchematicData activeData = targetRepo.loadActiveSchematic(schematicId);
+                int srcW = meta.sourceMaxX - meta.sourceMinX + 1;
+                int srcH = meta.sourceMaxY - meta.sourceMinY + 1;
+                int srcD = meta.sourceMaxZ - meta.sourceMinZ + 1;
+                if (activeData.sizeX() != srcW || activeData.sizeY() != srcH || activeData.sizeZ() != srcD) {
+                    targetRepo.abortRevoke(schematicId);
+                    if (player != null) {
+                        sendResult(player, false, "msg.keepyourbuilding.revoke_size_mismatch", meta.name, "", false);
+                    }
+                    return false;
+                }
+                RevokeUnpackJob job = new RevokeUnpackJob(
+                        targetRepo, effWorldId, schematicId, meta.name, targetLevel,
+                        new BlockPos(meta.sourceMinX, meta.sourceMinY, meta.sourceMinZ),
+                        meta.packModeUsed == null ? PackOnSaveMode.FULL_CLEAR : meta.packModeUsed,
+                        activeData, notifyPlayerUuid, actorName
+                );
+                activeJobs.put(schematicId, job);
+                if (player != null) {
+                    sendResult(player, true, "msg.keepyourbuilding.revoke_started", meta.name, "", false);
+                }
+                return true;
+            }
+
+            targetRepo.completeRevoke(schematicId, actorName, false);
+            previewCache.invalidateByPrefix(schematicId);
+            if (this.worldId.equals(effWorldId) && meta.sourceDimension != null) {
+                broadcastLockedRegionsInDimension(meta.sourceDimension);
+            }
+            if (player != null) {
+                sendResult(player, true, "msg.keepyourbuilding.revoke_complete", meta.name, "", false);
+            }
+            return true;
+        } catch (Exception e) {
+            KybCommon.LOGGER.error("Failed to revoke schematic {}", schematicId, e);
+            try {
+                targetRepo.abortRevoke(schematicId);
+            } catch (IOException ignored) {
+            }
+            if (player != null) sendResult(player, false, "msg.keepyourbuilding.internal_error", e.getMessage(), "", false);
+            return false;
+        }
     }
 
     public boolean isJobActive(String schematicId) {
@@ -357,6 +686,24 @@ public final class KybServerManager {
 
     public boolean startPlacementWithRepo(
             SchematicRepository targetRepo,
+            String schematicId,
+            String token,
+            String signature,
+            ServerLevel level,
+            BlockPos origin,
+            RotationStep rotation,
+            MirrorMode mirror,
+            boolean ignoreAir,
+            UUID actorUuid,
+            String actorName
+    ) {
+        return startPlacementWithRepo(targetRepo, this.worldId, schematicId, token, signature,
+                level, origin, rotation, mirror, ignoreAir, actorUuid, actorName);
+    }
+
+    public boolean startPlacementWithRepo(
+            SchematicRepository targetRepo,
+            String targetWorldId,
             String schematicId,
             String token,
             String signature,
@@ -390,8 +737,9 @@ public final class KybServerManager {
             if (!targetRepo.beginPlacement(schematicId, token, signature, config.requireServerSignature)) {
                 return false;
             }
+            String effWorldId = (targetWorldId == null || targetWorldId.isBlank()) ? this.worldId : targetWorldId;
             PlacementJob job = new PlacementJob(
-                    targetRepo, schematicId, verify.metadata().name, level, actorUuid,
+                    targetRepo, effWorldId, schematicId, verify.metadata().name, level, actorUuid,
                     actorName, data, origin, rotation, mirror, ignoreAir
             );
             activeJobs.put(schematicId, job);
@@ -470,6 +818,7 @@ public final class KybServerManager {
 
     private final class PlacementJob implements ActiveJob {
         private final SchematicRepository targetRepo;
+        private final String targetWorldId;
         private final String schematicId;
         private final String name;
         private final ServerLevel level;
@@ -496,10 +845,11 @@ public final class KybServerManager {
         private int lastReportedPercent = -1;
 
         PlacementJob(
-                SchematicRepository targetRepo, String schematicId, String name, ServerLevel level, UUID playerUuid, String playerName,
+                SchematicRepository targetRepo, String targetWorldId, String schematicId, String name, ServerLevel level, UUID playerUuid, String playerName,
                 SchematicData data, BlockPos origin, RotationStep rotation, MirrorMode mirror, boolean ignoreAir
         ) {
             this.targetRepo = targetRepo;
+            this.targetWorldId = targetWorldId;
             this.schematicId = schematicId;
             this.name = name;
             this.level = level;
@@ -589,7 +939,10 @@ public final class KybServerManager {
             }
 
             try {
-                targetRepo.completePlacement(schematicId, undoSnapshot, playerUuid.toString(), playerName);
+                targetRepo.completePlacement(schematicId, undoSnapshot, playerUuid.toString(), playerName, targetWorldId);
+                if (worldId.equals(targetWorldId)) {
+                    broadcastLockedRegionsInDimension(level.dimension().identifier().toString());
+                }
             } catch (IOException e) {
                 KybCommon.LOGGER.error("Failed to persist placement completion for {}", schematicId, e);
             }
@@ -754,6 +1107,7 @@ public final class KybServerManager {
             try {
                 targetRepo.completeUndo(schematicId, recapturedState, actorName);
                 previewCache.invalidateByPrefix(schematicId);
+                broadcastLockedRegionsInDimension(level.dimension().identifier().toString());
             } catch (IOException e) {
                 KybCommon.LOGGER.error("Failed to commit Undo recapture for {}", schematicId, e);
             }
@@ -845,6 +1199,290 @@ public final class KybServerManager {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private final class PackClearJob implements ActiveJob {
+        private final SchematicRepository targetRepo;
+        private final String schematicId;
+        private final ServerLevel level;
+        private final BlockPos origin;
+        private final SchematicData data;
+        private final UUID notifyPlayerUuid;
+
+        private VoxelOpList pass1Support;
+        private VoxelOpList pass2Solid;
+        private int phase = 0;
+        private int cursor = 0;
+
+        PackClearJob(SchematicRepository targetRepo, String schematicId, ServerLevel level, BlockPos origin, SchematicData data, UUID notifyPlayerUuid) {
+            this.targetRepo = targetRepo;
+            this.schematicId = schematicId;
+            this.level = level;
+            this.origin = origin;
+            this.data = data;
+            this.notifyPlayerUuid = notifyPlayerUuid;
+        }
+
+        @Override
+        public SchematicRepository targetRepo() {
+            return targetRepo;
+        }
+
+        @Override
+        public boolean tick(int budget) {
+            if (phase == 0) {
+                prepare();
+                phase = 1;
+                cursor = 0;
+                return false;
+            }
+            if (phase == 1) {
+                int processed = 0;
+                BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+                int ox = origin.getX(), oy = origin.getY(), oz = origin.getZ();
+                int total1 = pass1Support.size();
+                while (cursor < total1 && processed < budget) {
+                    int i = cursor++;
+                    pos.set(ox + pass1Support.x(i), oy + pass1Support.y(i), oz + pass1Support.z(i));
+                    WorldSchematicEngine.clearBlockEntitySafely(level, pos);
+                    level.setBlock(pos, Blocks.AIR.defaultBlockState(), WorldSchematicEngine.PLACE_FLAGS);
+                    processed++;
+                }
+                if (cursor >= total1) {
+                    phase = 2;
+                    cursor = 0;
+                }
+                return false;
+            }
+            int processed = 0;
+            BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+            int ox = origin.getX(), oy = origin.getY(), oz = origin.getZ();
+            int total2 = pass2Solid.size();
+            while (cursor < total2 && processed < budget) {
+                int i = cursor++;
+                pos.set(ox + pass2Solid.x(i), oy + pass2Solid.y(i), oz + pass2Solid.z(i));
+                WorldSchematicEngine.clearBlockEntitySafely(level, pos);
+                level.setBlock(pos, Blocks.AIR.defaultBlockState(), WorldSchematicEngine.PLACE_FLAGS);
+                processed++;
+            }
+            return cursor >= total2;
+        }
+
+        private void prepare() {
+            Set<Block> blacklisted = WorldSchematicEngine.resolveBlockIdentitySet(config.blacklistedBlockSet);
+            int est = Math.max(64, data.nonAirBlockCount());
+            this.pass1Support = new VoxelOpList(Math.max(64, est / 4));
+            this.pass2Solid = new VoxelOpList(est);
+
+            int sx = data.sizeX(), sy = data.sizeY(), sz = data.sizeZ();
+            int[] indices = data.blockIndices();
+            int ox = origin.getX(), oy = origin.getY(), oz = origin.getZ();
+            BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+
+            for (int y = 0; y < sy; y++) {
+                int yBase = y * sz;
+                for (int z = 0; z < sz; z++) {
+                    int rowBase = (yBase + z) * sx;
+                    for (int x = 0; x < sx; x++) {
+                        if (indices[rowBase + x] == 0) {
+                            continue;
+                        }
+                        pos.set(ox + x, oy + y, oz + z);
+                        BlockState live = level.getBlockState(pos);
+                        if (live.isAir() || blacklisted.contains(live.getBlock())) {
+                            continue;
+                        }
+                        if (WorldSchematicEngine.isSupportDependentPalette(live)) {
+                            pass1Support.add(x, y, z, 0);
+                        } else {
+                            pass2Solid.add(x, y, z, 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private final class RevokeUnpackJob implements ActiveJob {
+        private final SchematicRepository targetRepo;
+        private final String targetWorldId;
+        private final String schematicId;
+        private final String name;
+        private final ServerLevel level;
+        private final BlockPos origin;
+        private final PackOnSaveMode packModeUsed;
+        private final SchematicData data;
+        private final UUID notifyPlayerUuid;
+        private final String actorName;
+
+        private BlockState[] resolvedPalette;
+        private VoxelOpList pass1Solid;
+        private VoxelOpList pass2Support;
+        private int phase = 0;
+        private int cursor = 0;
+
+        RevokeUnpackJob(
+                SchematicRepository targetRepo,
+                String targetWorldId,
+                String schematicId,
+                String name,
+                ServerLevel level,
+                BlockPos origin,
+                PackOnSaveMode packModeUsed,
+                SchematicData data,
+                UUID notifyPlayerUuid,
+                String actorName
+        ) {
+            this.targetRepo = targetRepo;
+            this.targetWorldId = targetWorldId;
+            this.schematicId = schematicId;
+            this.name = name;
+            this.level = level;
+            this.origin = origin;
+            this.packModeUsed = packModeUsed;
+            this.data = data;
+            this.notifyPlayerUuid = notifyPlayerUuid;
+            this.actorName = actorName;
+        }
+
+        @Override
+        public SchematicRepository targetRepo() {
+            return targetRepo;
+        }
+
+        @Override
+        public boolean tick(int budget) {
+            if (phase == 0) {
+                prepare();
+                phase = (packModeUsed == PackOnSaveMode.FULL_CLEAR) ? 1 : 3;
+                cursor = 0;
+                return false;
+            }
+            if (phase == 1) {
+                int processed = 0;
+                BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+                int ox = origin.getX(), oy = origin.getY(), oz = origin.getZ();
+                int total1 = pass1Solid.size();
+                while (cursor < total1 && processed < budget) {
+                    int i = cursor++;
+                    pos.set(ox + pass1Solid.x(i), oy + pass1Solid.y(i), oz + pass1Solid.z(i));
+                    WorldSchematicEngine.clearBlockEntitySafely(level, pos);
+                    level.setBlock(pos, resolvedPalette[pass1Solid.paletteIndex(i)], WorldSchematicEngine.PLACE_FLAGS);
+                    processed++;
+                }
+                if (cursor >= total1) {
+                    phase = 2;
+                    cursor = 0;
+                }
+                return false;
+            }
+            if (phase == 2) {
+                int processed = 0;
+                BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+                int ox = origin.getX(), oy = origin.getY(), oz = origin.getZ();
+                int total2 = pass2Support.size();
+                while (cursor < total2 && processed < budget) {
+                    int i = cursor++;
+                    pos.set(ox + pass2Support.x(i), oy + pass2Support.y(i), oz + pass2Support.z(i));
+                    WorldSchematicEngine.clearBlockEntitySafely(level, pos);
+                    level.setBlock(pos, resolvedPalette[pass2Support.paletteIndex(i)], WorldSchematicEngine.PLACE_FLAGS);
+                    processed++;
+                }
+                if (cursor >= total2) {
+                    phase = 3;
+                }
+                return false;
+            }
+
+            for (BlockEntityRecord beRec : data.blockEntities()) {
+                BlockPos worldPos = origin.offset(beRec.x(), beRec.y(), beRec.z());
+                if (!protectedTargetBlocks.contains(level.getBlockState(worldPos).getBlock())) {
+                    WorldSchematicEngine.applyBlockEntity(level, worldPos, beRec, data.dataVersion(), null);
+                }
+            }
+            for (EntityRecord entRec : data.entities()) {
+                WorldSchematicEngine.spawnEntity(
+                        level, origin, data.sizeX(), data.sizeZ(),
+                        entRec, data.dataVersion(), MirrorMode.NONE, RotationStep.NONE, null
+                );
+            }
+
+            try {
+                targetRepo.completeRevoke(schematicId, actorName, true);
+                previewCache.invalidateByPrefix(schematicId);
+                if (worldId.equals(targetWorldId)) {
+                    broadcastLockedRegionsInDimension(level.dimension().identifier().toString());
+                }
+            } catch (IOException e) {
+                KybCommon.LOGGER.error("Failed to persist revoke completion for {}", schematicId, e);
+            }
+
+            ServerPlayer player = notifyPlayerUuid == null ? null : server.getPlayerList().getPlayer(notifyPlayerUuid);
+            if (player != null) {
+                sendResult(player, true, "msg.keepyourbuilding.revoke_unpack_complete", name, "", false);
+            }
+            return true;
+        }
+
+        private void prepare() {
+            if (packModeUsed != PackOnSaveMode.FULL_CLEAR) {
+                this.pass1Solid = new VoxelOpList(0);
+                this.pass2Support = new VoxelOpList(0);
+                return;
+            }
+            List<BlockStateEntry> pal = data.palette();
+            int palSize = pal.size();
+            this.resolvedPalette = new BlockState[palSize];
+            boolean[] isUnknown = new boolean[palSize];
+            boolean[] isAir = new boolean[palSize];
+            boolean[] isSupport = new boolean[palSize];
+            Set<String> missing = new LinkedHashSet<>();
+            for (int i = 0; i < palSize; i++) {
+                isAir[i] = pal.get(i).isAir();
+                int before = missing.size();
+                BlockState st = WorldSchematicEngine.resolveBlockState(
+                        level, pal.get(i), data.dataVersion(), MirrorMode.NONE, RotationStep.NONE, missing);
+                resolvedPalette[i] = st;
+                isUnknown[i] = missing.size() > before;
+                isSupport[i] = WorldSchematicEngine.isSupportDependentPalette(st);
+            }
+
+            int est = Math.max(64, data.nonAirBlockCount());
+            this.pass1Solid = new VoxelOpList(est);
+            this.pass2Support = new VoxelOpList(Math.max(64, est / 4));
+
+            int sx = data.sizeX(), sy = data.sizeY(), sz = data.sizeZ();
+            int[] indices = data.blockIndices();
+            int ox = origin.getX(), oy = origin.getY(), oz = origin.getZ();
+            BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+
+            for (int y = 0; y < sy; y++) {
+                int yBase = y * sz;
+                for (int z = 0; z < sz; z++) {
+                    int rowBase = (yBase + z) * sx;
+                    for (int x = 0; x < sx; x++) {
+                        int pIdx = indices[rowBase + x];
+                        if (isAir[pIdx] || isUnknown[pIdx]) {
+                            continue;
+                        }
+                        pos.set(ox + x, oy + y, oz + z);
+                        BlockState existing = level.getBlockState(pos);
+                        if (protectedTargetBlocks.contains(existing.getBlock())) {
+                            continue;
+                        }
+                        BlockState targetState = resolvedPalette[pIdx];
+                        if (targetState == existing && !existing.hasBlockEntity()) {
+                            continue;
+                        }
+                        if (isSupport[pIdx]) {
+                            pass2Support.add(x, y, z, pIdx);
+                        } else {
+                            pass1Solid.add(x, y, z, pIdx);
                         }
                     }
                 }

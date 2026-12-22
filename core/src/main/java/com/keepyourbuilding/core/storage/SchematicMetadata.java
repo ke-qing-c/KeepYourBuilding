@@ -1,5 +1,6 @@
 package com.keepyourbuilding.core.storage;
 
+import com.keepyourbuilding.core.config.PackOnSaveMode;
 import com.keepyourbuilding.core.model.MirrorMode;
 import com.keepyourbuilding.core.model.RotationStep;
 
@@ -56,6 +57,25 @@ public final class SchematicMetadata {
     public boolean lastIgnoreAir = false;
     public long undoDeadline;
 
+    public String sourceWorldId;
+    public String sourceDimension;
+    public int sourceMinX;
+    public int sourceMinY;
+    public int sourceMinZ;
+    public int sourceMaxX;
+    public int sourceMaxY;
+    public int sourceMaxZ;
+    public boolean sourceRegionLocked = false;
+    public PackOnSaveMode packModeUsed = PackOnSaveMode.NONE;
+    public boolean packedCleared = false;
+    public long revokedAt = 0L;
+    public String revokedByName;
+
+    public String lastPlacedWorldId;
+    public int lastPlacedSizeX;
+    public int lastPlacedSizeY;
+    public int lastPlacedSizeZ;
+
     public boolean isUndoWindowOpen(long nowMillis) {
         return state == SchematicState.USED && undoDeadline > 0 && nowMillis <= undoDeadline;
     }
@@ -97,6 +117,23 @@ public final class SchematicMetadata {
         m.lastMirror = lastMirror;
         m.lastIgnoreAir = lastIgnoreAir;
         m.undoDeadline = undoDeadline;
+        m.sourceWorldId = sourceWorldId;
+        m.sourceDimension = sourceDimension;
+        m.sourceMinX = sourceMinX;
+        m.sourceMinY = sourceMinY;
+        m.sourceMinZ = sourceMinZ;
+        m.sourceMaxX = sourceMaxX;
+        m.sourceMaxY = sourceMaxY;
+        m.sourceMaxZ = sourceMaxZ;
+        m.sourceRegionLocked = sourceRegionLocked;
+        m.packModeUsed = packModeUsed == null ? PackOnSaveMode.NONE : packModeUsed;
+        m.packedCleared = packedCleared;
+        m.revokedAt = revokedAt;
+        m.revokedByName = revokedByName;
+        m.lastPlacedWorldId = lastPlacedWorldId;
+        m.lastPlacedSizeX = lastPlacedSizeX;
+        m.lastPlacedSizeY = lastPlacedSizeY;
+        m.lastPlacedSizeZ = lastPlacedSizeZ;
         return m;
     }
 }
