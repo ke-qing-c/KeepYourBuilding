@@ -438,5 +438,41 @@ class CoreModuleTest {
                 "world1", "minecraft:overworld", 0, 64, 0, 4, 67, 4,
                 true, PackOnSaveMode.NONE
         );
+
+        // adminUnlockRegion must also clear ACTIVE_UNDO lock (7-day undo window)
+        SchematicRepository.SaveResult undoUnlockTarget = repo.saveNewSchematicInRegion(
+                "UndoUnlockTarget", "u1", "Alice", data,
+                "world4", "minecraft:overworld", 0, 64, 0, 4, 67, 4,
+                true, PackOnSaveMode.FULL_CLEAR
+        );
+        assertTrue(repo.beginPlacement(undoUnlockTarget.metadata().id, undoUnlockTarget.credential().token, undoUnlockTarget.credential().signature, true));
+        long now2 = System.currentTimeMillis();
+        UndoSnapshotData undoSnap = new UndoSnapshotData(
+                undoUnlockTarget.metadata().id, 3955, "1.21.1", "minecraft:overworld",
+                40, 64, 40, 5, 4, 5, RotationStep.NONE, MirrorMode.NONE, false,
+                now2, now2 + 7 * KybConstants.MILLIS_PER_DAY,
+                "u1", "Alice",
+                List.of(BlockStateEntry.air()), new int[5 * 4 * 5], new byte[13], List.of(), List.of()
+        );
+        repo.completePlacement(undoUnlockTarget.metadata().id, undoSnap, "u1", "Alice", "world1");
+        List<LockedRegion> hits = repo.findAllOverlappingRegions(
+                "world1", "minecraft:overworld", 40, 64, 40, 44, 67, 44, now2);
+        assertEquals(1, hits.size());
+        assertEquals(LockedRegion.Kind.ACTIVE_UNDO, hits.get(0).kind());
+        assertThrows(RegionOverlapException.class, () -> repo.saveNewSchematicInRegion(
+                "BlockedByUndo", "u2", "Bob", data,
+                "world1", "minecraft:overworld", 40, 64, 40, 44, 67, 44,
+                true, PackOnSaveMode.NONE
+        ));
+        SchematicMetadata undoCleared = repo.adminUnlockRegion(undoUnlockTarget.metadata().id, "Admin").orElseThrow();
+        assertEquals(0L, undoCleared.undoDeadline);
+        assertFalse(repo.hasUndoSnapshot(undoUnlockTarget.metadata().id));
+        assertTrue(repo.findAllOverlappingRegions(
+                "world1", "minecraft:overworld", 40, 64, 40, 44, 67, 44, now2).isEmpty());
+        repo.saveNewSchematicInRegion(
+                "AfterUndoUnlock", "u2", "Bob", data,
+                "world1", "minecraft:overworld", 40, 64, 40, 44, 67, 44,
+                true, PackOnSaveMode.NONE
+        );
     }
 }

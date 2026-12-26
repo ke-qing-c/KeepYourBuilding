@@ -42,6 +42,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -156,7 +157,19 @@ public final class KybServerManager {
         }
     }
 
+    public void broadcastLockedRegionsToAllPlayers() {
+        Map<String, KybPayloads.S2CLockedRegionsPayload> byDim = new HashMap<>();
+        for (ServerPlayer p : server.getPlayerList().getPlayers()) {
+            String dimId = p.serverLevel().dimension().location().toString();
+            KybPayloads.S2CLockedRegionsPayload pkt = byDim.computeIfAbsent(dimId, this::buildLockedRegionsPayload);
+            KybCommon.platform().sendToPlayer(p, pkt);
+        }
+    }
+
     private KybPayloads.S2CLockedRegionsPayload buildLockedRegionsPayload(String dimId) {
+        if (!config.preventOverlappingSelections) {
+            return new KybPayloads.S2CLockedRegionsPayload(dimId, List.of());
+        }
         List<LockedRegion> locked = repository.listLockedRegions(worldId, dimId, System.currentTimeMillis());
         List<KybPayloads.LockedRegionView> views = new ArrayList<>(Math.min(locked.size(), 512));
         for (LockedRegion r : locked) {
@@ -187,6 +200,7 @@ public final class KybServerManager {
         } else {
             this.repository.rebuildIndexAndRecoverTransientStates();
         }
+        broadcastLockedRegionsToAllPlayers();
     }
 
     public synchronized void saveConfig() throws IOException {

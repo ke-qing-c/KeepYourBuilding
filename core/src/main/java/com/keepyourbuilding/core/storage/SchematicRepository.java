@@ -198,6 +198,56 @@ public final class SchematicRepository {
         return Optional.empty();
     }
 
+    public List<LockedRegion> findAllOverlappingRegions(
+            String worldId,
+            String dimensionId,
+            int minX, int minY, int minZ,
+            int maxX, int maxY, int maxZ,
+            long nowMillis
+    ) {
+        if (worldId == null || worldId.isBlank() || dimensionId == null || dimensionId.isBlank()) {
+            return List.of();
+        }
+        List<LockedRegion> out = new ArrayList<>();
+        for (SchematicMetadata meta : metadataCache.values()) {
+            if (meta.state == SchematicState.REVOKED) {
+                continue;
+            }
+            if (meta.sourceRegionLocked && worldId.equals(meta.sourceWorldId) && dimensionId.equals(meta.sourceDimension)) {
+                if (meta.sourceMinX <= maxX && meta.sourceMaxX >= minX
+                        && meta.sourceMinY <= maxY && meta.sourceMaxY >= minY
+                        && meta.sourceMinZ <= maxZ && meta.sourceMaxZ >= minZ) {
+                    out.add(new LockedRegion(
+                            meta.id, meta.name, meta.creatorName, meta.sourceWorldId, meta.sourceDimension,
+                            meta.sourceMinX, meta.sourceMinY, meta.sourceMinZ,
+                            meta.sourceMaxX, meta.sourceMaxY, meta.sourceMaxZ,
+                            LockedRegion.Kind.SAVED_SOURCE
+                    ));
+                }
+            }
+            if (meta.isUndoWindowOpen(nowMillis)
+                    && undoPresentSet.contains(meta.id)
+                    && worldId.equals(meta.lastPlacedWorldId)
+                    && dimensionId.equals(meta.lastPlacedDimension)
+                    && meta.lastPlacedSizeX > 0 && meta.lastPlacedSizeY > 0 && meta.lastPlacedSizeZ > 0) {
+                int pMaxX = meta.lastPlacedX + meta.lastPlacedSizeX - 1;
+                int pMaxY = meta.lastPlacedY + meta.lastPlacedSizeY - 1;
+                int pMaxZ = meta.lastPlacedZ + meta.lastPlacedSizeZ - 1;
+                if (meta.lastPlacedX <= maxX && pMaxX >= minX
+                        && meta.lastPlacedY <= maxY && pMaxY >= minY
+                        && meta.lastPlacedZ <= maxZ && pMaxZ >= minZ) {
+                    out.add(new LockedRegion(
+                            meta.id, meta.name, meta.lastPlacedByName, meta.lastPlacedWorldId, meta.lastPlacedDimension,
+                            meta.lastPlacedX, meta.lastPlacedY, meta.lastPlacedZ,
+                            pMaxX, pMaxY, pMaxZ,
+                            LockedRegion.Kind.ACTIVE_UNDO
+                    ));
+                }
+            }
+        }
+        return out;
+    }
+
     public List<LockedRegion> listLockedRegions(String worldId, String dimensionIdOrNull, long nowMillis) {
         if (worldId == null || worldId.isBlank()) {
             return List.of();
@@ -746,9 +796,20 @@ public final class SchematicRepository {
                 if (meta == null) {
                     return Optional.empty();
                 }
+                boolean sourceUnlocked = meta.sourceRegionLocked;
+                boolean undoClosed = undoPresentSet.contains(schematicId) || meta.undoDeadline > 0L;
                 meta.sourceRegionLocked = false;
+                if (sourceUnlocked) {
+                    meta.packedCleared = false;
+                }
+                if (undoClosed) {
+                    Files.deleteIfExists(undoFileFor(schematicId));
+                    undoPresentSet.remove(schematicId);
+                    meta.undoDeadline = 0L;
+                }
                 writeMetadataAtomic(dir, meta);
-                appendAudit("ADMIN_UNLOCK_REGION", schematicId, adminName, "unlocked");
+                appendAudit("ADMIN_UNLOCK_REGION", schematicId, adminName,
+                        "sourceUnlocked=" + sourceUnlocked + " undoClosed=" + undoClosed);
                 return Optional.of(meta.copy());
             }
         }
@@ -759,34 +820,36 @@ public final class SchematicRepository {
         if (dir == null) {
             return Optional.empty();
         }
-        synchronized (lockFor(schematicId)) {
-            SchematicMetadata meta = metadataCache.get(schematicId);
-            if (meta == null) {
-                return Optional.empty();
-            }
-            meta.state = SchematicState.UNUSED;
-            meta.undoDeadline = 0;
-            Files.deleteIfExists(undoFileFor(schematicId));
-            undoPresentSet.remove(schematicId);
+        synchronized (regionLock) {
+            synchronized (lockFor(schematicId)) {
+                SchematicMetadata meta = metadataCache.get(schematicId);
+                if (meta == null) {
+                    return Optional.empty();
+                }
+                meta.state = SchematicState.UNUSED;
+                meta.undoDeadline = 0;
+                Files.deleteIfExists(undoFileFor(schematicId));
+                undoPresentSet.remove(schematicId);
 
-            if (revertToOriginal) {
-                meta.hasActiveRevision = false;
-                SchematicData orig = SchematicCodec.readFromFile(dir.resolve(ORIGINAL_FILE));
-                meta.sizeX = orig.sizeX();
-                meta.sizeY = orig.sizeY();
-                meta.sizeZ = orig.sizeZ();
-                meta.nonAirBlockCount = orig.nonAirBlockCount();
-                meta.blockEntityCount = orig.blockEntities().size();
-                meta.entityCount = orig.entities().size();
-                meta.hasNonVanillaBlocks = orig.hasNonVanillaBlocks();
-                meta.nonVanillaBlockCount = orig.nonVanillaBlockCount();
-                meta.nonVanillaBlockSamples = new ArrayList<>(orig.nonVanillaBlockIds());
-                meta.mcVersion = orig.mcVersion();
-                meta.dataVersion = orig.dataVersion();
+                if (revertToOriginal) {
+                    meta.hasActiveRevision = false;
+                    SchematicData orig = SchematicCodec.readFromFile(dir.resolve(ORIGINAL_FILE));
+                    meta.sizeX = orig.sizeX();
+                    meta.sizeY = orig.sizeY();
+                    meta.sizeZ = orig.sizeZ();
+                    meta.nonAirBlockCount = orig.nonAirBlockCount();
+                    meta.blockEntityCount = orig.blockEntities().size();
+                    meta.entityCount = orig.entities().size();
+                    meta.hasNonVanillaBlocks = orig.hasNonVanillaBlocks();
+                    meta.nonVanillaBlockCount = orig.nonVanillaBlockCount();
+                    meta.nonVanillaBlockSamples = new ArrayList<>(orig.nonVanillaBlockIds());
+                    meta.mcVersion = orig.mcVersion();
+                    meta.dataVersion = orig.dataVersion();
+                }
+                writeMetadataAtomic(dir, meta);
+                appendAudit("ADMIN_RESET", schematicId, adminName, "revertToOriginal=" + revertToOriginal);
+                return Optional.of(meta.copy());
             }
-            writeMetadataAtomic(dir, meta);
-            appendAudit("ADMIN_RESET", schematicId, adminName, "revertToOriginal=" + revertToOriginal);
-            return Optional.of(meta.copy());
         }
     }
 

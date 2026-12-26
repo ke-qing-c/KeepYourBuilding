@@ -4,6 +4,7 @@ import com.keepyourbuilding.core.KybConstants;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -70,7 +71,11 @@ public final class ClientCredentialStore {
         Path target = credentialsDir.resolve(safeName + "_" + shortId + KybConstants.CREDENTIAL_EXTENSION);
         Path tmp = credentialsDir.resolve(safeName + "_" + shortId + ".tmp");
         Files.writeString(tmp, envelope.trim(), StandardCharsets.UTF_8);
-        Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        try {
+            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+        }
 
         StoredCredential stored = new StoredCredential(cred, envelope.trim(), target);
         cache.put(cred.schematicId, stored);

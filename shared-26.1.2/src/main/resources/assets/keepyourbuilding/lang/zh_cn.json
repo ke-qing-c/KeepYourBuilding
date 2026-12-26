@@ -98,6 +98,11 @@
   "gui.keepyourbuilding.confirm_finalize.line2": "确认后将立即关闭本次 7 现实日撤销窗口，并删除对应的撤销快照，此后无法再撤销本次放置。",
   "gui.keepyourbuilding.confirm_finalize.line3": "该区域的橙色撤销保护框会立即解除，之后可以重新框选保存。",
 
+  "gui.keepyourbuilding.confirm_delete_local.title": "确认仅从本地移除凭证",
+  "gui.keepyourbuilding.confirm_delete_local.line1": "建筑名称: %s",
+  "gui.keepyourbuilding.confirm_delete_local.line2": "警告：此操作仅删除本机 .kybkey 密钥文件，不会解除服务端的红/橙色区域锁定！如需解锁请先使用「撤回并还原」或「确认落成解锁」。",
+  "gui.keepyourbuilding.confirm_delete_local.line3": "若未提前备份密钥串，移除后需联系管理员使用 /kyb admin reissue 补发或 /kyb admin unlock 解锁。",
+
   "hud.keepyourbuilding.selection": "选区: %s × %s × %s (%s 方块)",
   "hud.keepyourbuilding.preview": "预览: %s | 起点 %s | 旋转 %s° | 镜像 %s",
   "hud.keepyourbuilding.preview_hint": "右键方块移动锚点 · Alt+滚轮微调 · 按 K 打开菜单放置",

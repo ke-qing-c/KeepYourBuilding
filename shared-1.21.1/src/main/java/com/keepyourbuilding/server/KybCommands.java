@@ -2,6 +2,7 @@ package com.keepyourbuilding.server;
 
 import com.keepyourbuilding.KybCommon;
 import com.keepyourbuilding.core.config.PackOnSaveMode;
+import com.keepyourbuilding.core.storage.LockedRegion;
 import com.keepyourbuilding.core.storage.SchematicMetadata;
 import com.keepyourbuilding.core.storage.SchematicRepository;
 import com.keepyourbuilding.network.KybPayloads;
@@ -13,6 +14,7 @@ import net.minecraft.ChatFormatting;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.arguments.EntityArgument;
+import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.HoverEvent;
@@ -21,9 +23,11 @@ import net.minecraft.server.level.ServerPlayer;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.Set;
 
 public final class KybCommands {
     private static final DateTimeFormatter TIME_FMT =
@@ -81,7 +85,13 @@ public final class KybCommands {
                                 .then(Commands.argument("id", StringArgumentType.word())
                                         .suggests(SUGGEST_IDS)
                                         .executes(ctx -> forceFinalize(ctx.getSource(), StringArgumentType.getString(ctx, "id")))))
+                        .then(Commands.literal("locked")
+                                .executes(ctx -> listLockedRegions(ctx.getSource(), false))
+                                .then(Commands.literal("here")
+                                        .executes(ctx -> listLockedRegions(ctx.getSource(), true))))
                         .then(Commands.literal("unlock")
+                                .then(Commands.literal("here")
+                                        .executes(ctx -> unlockRegionsHere(ctx.getSource())))
                                 .then(Commands.argument("id", StringArgumentType.word())
                                         .suggests(SUGGEST_IDS)
                                         .executes(ctx -> unlockRegion(ctx.getSource(), StringArgumentType.getString(ctx, "id")))))
@@ -213,6 +223,7 @@ public final class KybCommands {
                 return 0;
             }
             mgr.invalidatePreviewCache(fullId.get());
+            mgr.broadcastLockedRegionsToAllPlayers();
             source.sendSuccess(() -> Component.literal("Reset schematic '" + updated.get().name + "' to UNUSED (revertToOriginal=" + revertToOriginal + ").")
                     .withStyle(ChatFormatting.GREEN), true);
             return 1;
@@ -293,6 +304,99 @@ public final class KybCommands {
         }
     }
 
+    private static int listLockedRegions(CommandSourceStack source, boolean onlyHere) {
+        KybServerManager mgr = KybServerManager.get();
+        if (mgr == null) return 0;
+        try {
+            List<LockedRegion> regions;
+            String header;
+            if (onlyHere) {
+                ServerPlayer player = source.getPlayer();
+                if (player == null) {
+                    source.sendFailure(Component.literal("This command must be run by a player. Use '/kyb admin locked' from console."));
+                    return 0;
+                }
+                String dimId = player.serverLevel().dimension().location().toString();
+                BlockPos feet = player.blockPosition();
+                regions = mgr.repository().findAllOverlappingRegions(
+                        mgr.worldId(), dimId,
+                        feet.getX(), feet.getY(), feet.getZ(),
+                        feet.getX(), feet.getY() + 1, feet.getZ(),
+                        System.currentTimeMillis());
+                header = "=== KeepYourBuilding Locked Regions Here (" + regions.size() + ") ===";
+            } else {
+                regions = mgr.repository().listLockedRegions(mgr.worldId(), null, System.currentTimeMillis());
+                header = "=== KeepYourBuilding Locked Regions (" + regions.size() + ") ===";
+            }
+            source.sendSuccess(() -> Component.literal(header).withStyle(ChatFormatting.AQUA), false);
+            if (regions.isEmpty()) {
+                source.sendSuccess(() -> Component.literal("No active locked regions found.")
+                        .withStyle(ChatFormatting.GRAY), false);
+                return 0;
+            }
+            for (LockedRegion r : regions) {
+                boolean isUndo = r.kind() == LockedRegion.Kind.ACTIVE_UNDO;
+                ChatFormatting color = isUndo ? ChatFormatting.GOLD : ChatFormatting.RED;
+                String tag = isUndo ? "[UNDO]" : "[SOURCE]";
+                String line = String.format("%s [%s] %s | by %s | %s %s",
+                        tag, r.schematicId(), r.name(), r.ownerName(), r.dimensionId(), r.formatBounds());
+                source.sendSuccess(() -> Component.literal(line).withStyle(style -> style
+                        .withColor(color)
+                        .withClickEvent(new ClickEvent(ClickEvent.Action.COPY_TO_CLIPBOARD, r.schematicId()))
+                        .withHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT,
+                                Component.literal("Click to copy full ID: " + r.schematicId())))), false);
+            }
+            return regions.size();
+        } catch (Exception e) {
+            source.sendFailure(Component.literal("Error listing locked regions: " + e.getMessage()));
+            return 0;
+        }
+    }
+
+    private static int unlockRegionsHere(CommandSourceStack source) {
+        KybServerManager mgr = KybServerManager.get();
+        if (mgr == null) return 0;
+        ServerPlayer player = source.getPlayer();
+        if (player == null) {
+            source.sendFailure(Component.literal("This command must be run by a player. Use '/kyb admin locked' and '/kyb admin unlock <id>' from console."));
+            return 0;
+        }
+        String dimId = player.serverLevel().dimension().location().toString();
+        BlockPos feet = player.blockPosition();
+        List<LockedRegion> hits = mgr.repository().findAllOverlappingRegions(
+                mgr.worldId(), dimId,
+                feet.getX(), feet.getY(), feet.getZ(),
+                feet.getX(), feet.getY() + 1, feet.getZ(),
+                System.currentTimeMillis());
+        if (hits.isEmpty()) {
+            source.sendFailure(Component.literal("No locked region intersects your position ("
+                    + feet.getX() + "," + feet.getY() + "," + feet.getZ() + ") in " + dimId
+                    + ". Stand inside the box or run '/kyb admin locked'."));
+            return 0;
+        }
+        try {
+            Set<String> ids = new LinkedHashSet<>();
+            for (LockedRegion r : hits) {
+                ids.add(r.schematicId());
+            }
+            int unlockedCount = 0;
+            for (String id : ids) {
+                Optional<SchematicMetadata> updated = mgr.repository().adminUnlockRegion(id, source.getTextName());
+                if (updated.isPresent()) {
+                    unlockedCount++;
+                    SchematicMetadata m = updated.get();
+                    source.sendSuccess(() -> Component.literal("Unlocked all region locks (source & undo) for '"
+                            + m.name + "' [" + m.id + "].").withStyle(ChatFormatting.GREEN), true);
+                }
+            }
+            mgr.broadcastLockedRegionsToAllPlayers();
+            return unlockedCount;
+        } catch (Exception e) {
+            source.sendFailure(Component.literal("Unlock here failed: " + e.getMessage()));
+            return 0;
+        }
+    }
+
     private static int unlockRegion(CommandSourceStack source, String idPrefix) {
         KybServerManager mgr = KybServerManager.get();
         if (mgr == null) return 0;
@@ -308,10 +412,11 @@ public final class KybCommands {
                 return 0;
             }
             SchematicMetadata m = updated.get();
-            if (mgr.worldId().equals(m.sourceWorldId) && m.sourceDimension != null) {
-                mgr.broadcastLockedRegionsInDimension(m.sourceDimension);
-            }
-            source.sendSuccess(() -> Component.literal("Unlocked source region for '" + m.name + "'.")
+            mgr.broadcastLockedRegionsToAllPlayers();
+            int remaining = mgr.repository().listLockedRegions(mgr.worldId(), null, System.currentTimeMillis()).size();
+            source.sendSuccess(() -> Component.literal("Unlocked all region locks (source & undo) for '"
+                    + m.name + "' [" + m.id + "]. Active locks remaining in this world: " + remaining
+                    + (remaining > 0 ? " (use '/kyb admin locked' to inspect)" : "") + ".")
                     .withStyle(ChatFormatting.GREEN), true);
             return 1;
         } catch (Exception e) {
@@ -335,7 +440,7 @@ public final class KybCommands {
                     .withStyle(ChatFormatting.GREEN), true);
             return 1;
         } else {
-            source.sendFailure(Component.literal("Cannot revoke schematic (not in UNUSED state, busy, or unpack unavailable)."));
+            source.sendFailure(Component.literal("Cannot revoke schematic (not in UNUSED state, busy, or unpack unavailable). Try '/kyb admin revoke <id> no-unpack' or '/kyb admin unlock <id>'."));
             return 0;
         }
     }
@@ -352,6 +457,9 @@ public final class KybCommands {
         }
         try {
             mgr.saveConfig();
+            if ("preventOverlap".equals(flag)) {
+                mgr.broadcastLockedRegionsToAllPlayers();
+            }
             source.sendSuccess(() -> Component.literal("Updated KeepYourBuilding " + flag + " = " + enabled)
                     .withStyle(ChatFormatting.GREEN), true);
             return 1;

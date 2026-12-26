@@ -23,7 +23,8 @@ public class KybMainScreen extends Screen {
         CONFIRM_PLACE,
         CONFIRM_UNDO,
         CONFIRM_REVOKE,
-        CONFIRM_FINALIZE
+        CONFIRM_FINALIZE,
+        CONFIRM_DELETE_LOCAL
     }
 
     private int activeTab = 1;
@@ -268,17 +269,8 @@ public class KybMainScreen extends Screen {
         }).bounds(rx + w1 + bGap, ay, w1, btnH).build());
 
         addRenderableWidget(Button.builder(Component.translatable("gui.keepyourbuilding.btn.delete_local"), b -> {
-            try {
-                KybClientState.credentialStore().deleteLocal(selected.credential().schematicId);
-                if (KybClientState.activePreview() != null
-                        && KybClientState.activePreview().schematicId.equals(selected.credential().schematicId)) {
-                    KybClientState.clearPreview();
-                }
-                selectedSchematicId = null;
-                KybClientNetwork.requestRefreshAllCredentials();
-                rebuildLayout();
-            } catch (IOException ignored) {
-            }
+            modalMode = ModalMode.CONFIRM_DELETE_LOCAL;
+            rebuildLayout();
         }).bounds(rx + (w1 + bGap) * 2, ay, w3, btnH).build());
 
         ay += stepH;
@@ -455,6 +447,28 @@ public class KybMainScreen extends Screen {
                 }
                 modalMode = ModalMode.NONE;
                 onClose();
+            }).bounds(mx + 14, my + mh - 30, (mw - 34) / 2, 20).build());
+
+            addRenderableWidget(Button.builder(Component.translatable("gui.keepyourbuilding.btn.cancel"), b -> {
+                modalMode = ModalMode.NONE;
+                rebuildLayout();
+            }).bounds(mx + 20 + (mw - 34) / 2, my + mh - 30, (mw - 34) / 2, 20).build());
+        } else if (modalMode == ModalMode.CONFIRM_DELETE_LOCAL) {
+            addRenderableWidget(Button.builder(Component.translatable("gui.keepyourbuilding.btn.confirm"), b -> {
+                if (selectedSchematicId != null) {
+                    try {
+                        KybClientState.credentialStore().deleteLocal(selectedSchematicId);
+                        if (KybClientState.activePreview() != null
+                                && KybClientState.activePreview().schematicId.equals(selectedSchematicId)) {
+                            KybClientState.clearPreview();
+                        }
+                        selectedSchematicId = null;
+                        KybClientNetwork.requestRefreshAllCredentials();
+                    } catch (IOException ignored) {
+                    }
+                }
+                modalMode = ModalMode.NONE;
+                rebuildLayout();
             }).bounds(mx + 14, my + mh - 30, (mw - 34) / 2, 20).build());
 
             addRenderableWidget(Button.builder(Component.translatable("gui.keepyourbuilding.btn.cancel"), b -> {
@@ -672,6 +686,13 @@ public class KybMainScreen extends Screen {
             graphics.text(this.font, Component.translatable("gui.keepyourbuilding.confirm_finalize.line1", name), mx + 14, my + 28, 0xFFFFFFFF);
             graphics.textWithWordWrap(this.font, Component.translatable("gui.keepyourbuilding.confirm_finalize.line2"), mx + 14, my + 44, mw - 28, 0xFFFDE68A);
             graphics.textWithWordWrap(this.font, Component.translatable("gui.keepyourbuilding.confirm_finalize.line3"), mx + 14, my + 86, mw - 28, 0xFF86EFAC);
+        } else if (modalMode == ModalMode.CONFIRM_DELETE_LOCAL && selectedSchematicId != null) {
+            String name = KybClientState.credentialStore().findBySchematicId(selectedSchematicId)
+                    .map(s -> s.credential().name).orElse(selectedSchematicId);
+            graphics.centeredText(this.font, Component.translatable("gui.keepyourbuilding.confirm_delete_local.title"), mx + mw / 2, my + 10, 0xFFFF5252);
+            graphics.text(this.font, Component.translatable("gui.keepyourbuilding.confirm_delete_local.line1", name), mx + 14, my + 28, 0xFFFFFFFF);
+            graphics.textWithWordWrap(this.font, Component.translatable("gui.keepyourbuilding.confirm_delete_local.line2"), mx + 14, my + 44, mw - 28, 0xFFFDE68A);
+            graphics.textWithWordWrap(this.font, Component.translatable("gui.keepyourbuilding.confirm_delete_local.line3"), mx + 14, my + 86, mw - 28, 0xFFFCA5A5);
         }
     }
 

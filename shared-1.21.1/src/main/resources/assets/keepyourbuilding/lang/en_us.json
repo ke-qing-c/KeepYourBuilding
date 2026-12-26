@@ -97,6 +97,11 @@
   "gui.keepyourbuilding.confirm_finalize.line2": "This immediately closes the 7-day Undo window and deletes its undo snapshot. You will no longer be able to undo this placement.",
   "gui.keepyourbuilding.confirm_finalize.line3": "The amber Undo protection box will unlock immediately so this area can be selected and saved again.",
 
+  "gui.keepyourbuilding.confirm_delete_local.title": "Confirm Remove Local Credential",
+  "gui.keepyourbuilding.confirm_delete_local.line1": "Building: %s",
+  "gui.keepyourbuilding.confirm_delete_local.line2": "Warning: this only deletes the local .kybkey file and does NOT unlock any server-side locked region or Undo box! Use Revoke or Finalize first if you want to unlock.",
+  "gui.keepyourbuilding.confirm_delete_local.line3": "Without a backup key string, you will need an OP to run /kyb admin reissue or /kyb admin unlock.",
+
   "hud.keepyourbuilding.selection": "Selection: %s x %s x %s (%s blocks)",
   "hud.keepyourbuilding.preview": "Preview: %s | Origin %s | Rot %s° | Mirror %s",
   "hud.keepyourbuilding.preview_hint": "Right-click block to move · Alt+Scroll to nudge · Press K to place",
