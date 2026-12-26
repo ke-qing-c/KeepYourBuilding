@@ -53,6 +53,7 @@ public final class KeepYourBuildingFabric implements ModInitializer {
         PayloadTypeRegistry.serverboundPlay().register(KybPayloads.C2SPlaceSchematicPayload.TYPE, KybPayloads.C2SPlaceSchematicPayload.STREAM_CODEC);
         PayloadTypeRegistry.serverboundPlay().register(KybPayloads.C2SUndoPlacementPayload.TYPE, KybPayloads.C2SUndoPlacementPayload.STREAM_CODEC);
         PayloadTypeRegistry.serverboundPlay().register(KybPayloads.C2SRevokeSchematicPayload.TYPE, KybPayloads.C2SRevokeSchematicPayload.STREAM_CODEC);
+        PayloadTypeRegistry.serverboundPlay().register(KybPayloads.C2SFinalizePlacementPayload.TYPE, KybPayloads.C2SFinalizePlacementPayload.STREAM_CODEC);
 
         PayloadTypeRegistry.clientboundPlay().register(KybPayloads.S2CCredentialIssuedPayload.TYPE, KybPayloads.S2CCredentialIssuedPayload.STREAM_CODEC);
         PayloadTypeRegistry.clientboundPlay().register(KybPayloads.S2CCredentialStatusListPayload.TYPE, KybPayloads.S2CCredentialStatusListPayload.STREAM_CODEC);
@@ -90,6 +91,11 @@ public final class KeepYourBuildingFabric implements ModInitializer {
                 ctx.server().execute(() -> {
                     KybServerManager mgr = KybServerManager.get();
                     if (mgr != null) mgr.handleRevokeRequest(ctx.player(), payload);
+                }));
+        ServerPlayNetworking.registerGlobalReceiver(KybPayloads.C2SFinalizePlacementPayload.TYPE, (payload, ctx) ->
+                ctx.server().execute(() -> {
+                    KybServerManager mgr = KybServerManager.get();
+                    if (mgr != null) mgr.handleFinalizeRequest(ctx.player(), payload);
                 }));
 
         // Left-click block with wand sets Pos 1 and prevents breaking

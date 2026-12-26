@@ -28,7 +28,8 @@ public class KybMainScreen extends Screen {
         IMPORT_KEY,
         CONFIRM_PLACE,
         CONFIRM_UNDO,
-        CONFIRM_REVOKE
+        CONFIRM_REVOKE,
+        CONFIRM_FINALIZE
     }
 
     private int activeTab = 1; // Default to credentials if no complete selection, else Save tab
@@ -336,13 +337,20 @@ public class KybMainScreen extends Screen {
 
         int bottomY = panelY + panelH - 24;
         if (isUndoable) {
+            int halfRw = rw / 2 - 2;
             String rem = KybClientState.formatRemainingTime(st.undoDeadlineMillis());
             addRenderableWidget(Button.builder(
                     Component.translatable("gui.keepyourbuilding.btn.undo").append(" (" + rem + ")"),
                     b -> {
                         modalMode = ModalMode.CONFIRM_UNDO;
                         rebuildLayout();
-                    }).bounds(rx, bottomY, rw, 18).build());
+                    }).bounds(rx, bottomY, halfRw, 18).build());
+            addRenderableWidget(Button.builder(
+                    Component.translatable("gui.keepyourbuilding.btn.finalize"),
+                    b -> {
+                        modalMode = ModalMode.CONFIRM_FINALIZE;
+                        rebuildLayout();
+                    }).bounds(rx + halfRw + 4, bottomY, rw - halfRw - 4, 18).build());
         } else if (isUnused && st.canRevoke()) {
             int halfRw = rw / 2 - 2;
             Button placeBtn = Button.builder(Component.translatable("gui.keepyourbuilding.btn.place"), b -> {
@@ -422,7 +430,8 @@ public class KybMainScreen extends Screen {
                 modalFeedback = null;
                 rebuildLayout();
             }).bounds(mx + 20 + (mw - 34) / 2, my + mh - 30, (mw - 34) / 2, 20).build());
-        } else if (modalMode == ModalMode.CONFIRM_PLACE || modalMode == ModalMode.CONFIRM_UNDO || modalMode == ModalMode.CONFIRM_REVOKE) {
+        } else if (modalMode == ModalMode.CONFIRM_PLACE || modalMode == ModalMode.CONFIRM_UNDO
+                || modalMode == ModalMode.CONFIRM_REVOKE || modalMode == ModalMode.CONFIRM_FINALIZE) {
             ModalMode modeSnapshot = modalMode;
             addRenderableWidget(Button.builder(Component.translatable("gui.keepyourbuilding.btn.confirm"), b -> {
                 ClientCredentialStore.StoredCredential sel = selectedSchematicId == null
@@ -435,6 +444,8 @@ public class KybMainScreen extends Screen {
                         KybClientNetwork.requestUndo(sel.credential());
                     } else if (modeSnapshot == ModalMode.CONFIRM_REVOKE) {
                         KybClientNetwork.requestRevoke(sel.credential());
+                    } else if (modeSnapshot == ModalMode.CONFIRM_FINALIZE) {
+                        KybClientNetwork.requestFinalize(sel.credential());
                     }
                 }
                 modalMode = ModalMode.NONE;
@@ -528,7 +539,9 @@ public class KybMainScreen extends Screen {
         KybPayloads.LockedRegionView overlap = KybClientState.findOverlappingLockedRegion();
         if (overlap != null) {
             graphics.drawString(this.font,
-                    Component.translatable("gui.keepyourbuilding.selection_overlap", overlap.name()).withStyle(ChatFormatting.BOLD),
+                    Component.translatable(overlap.activeUndo()
+                            ? "gui.keepyourbuilding.selection_overlap_undo"
+                            : "gui.keepyourbuilding.selection_overlap", overlap.name()).withStyle(ChatFormatting.BOLD),
                     x, y, 0xFFFF3B30);
             y += 13;
             String bounds = "(" + overlap.minX() + "," + overlap.minY() + "," + overlap.minZ() + ") ~ ("
@@ -645,6 +658,13 @@ public class KybMainScreen extends Screen {
                             : "gui.keepyourbuilding.confirm_revoke.line2_no_unpack"),
                     mx + 14, my + 44, mw - 28, 0xFFFDE68A);
             graphics.drawWordWrap(this.font, Component.translatable("gui.keepyourbuilding.confirm_revoke.line3"), mx + 14, my + 86, mw - 28, 0xFFFCA5A5);
+        } else if (modalMode == ModalMode.CONFIRM_FINALIZE && selectedSchematicId != null) {
+            String name = KybClientState.credentialStore().findBySchematicId(selectedSchematicId)
+                    .map(s -> s.credential().name).orElse(selectedSchematicId);
+            graphics.drawCenteredString(this.font, Component.translatable("gui.keepyourbuilding.confirm_finalize.title"), mx + mw / 2, my + 10, 0xFFFACC15);
+            graphics.drawString(this.font, Component.translatable("gui.keepyourbuilding.confirm_finalize.line1", name), mx + 14, my + 28, 0xFFFFFFFF);
+            graphics.drawWordWrap(this.font, Component.translatable("gui.keepyourbuilding.confirm_finalize.line2"), mx + 14, my + 44, mw - 28, 0xFFFDE68A);
+            graphics.drawWordWrap(this.font, Component.translatable("gui.keepyourbuilding.confirm_finalize.line3"), mx + 14, my + 86, mw - 28, 0xFF86EFAC);
         }
     }
 

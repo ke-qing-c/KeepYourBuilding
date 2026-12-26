@@ -1,6 +1,6 @@
 {
   "item.keepyourbuilding.building_wand": "Building Anchor Wand",
-  "item.keepyourbuilding.building_wand.tooltip.1": "Left-click block: Set Selection Pos 1",
+  "item.keepyourbuilding.building_wand.tooltip.1": "Left-click block: Set Pos 1; Sneak + Left-click: Clear selection",
   "item.keepyourbuilding.building_wand.tooltip.2": "Right-click block: Set Selection Pos 2 / Move Preview Anchor",
   "item.keepyourbuilding.building_wand.tooltip.3": "Sneak + Right-click: Open KeepYourBuilding Menu",
   "item.keepyourbuilding.building_wand.tooltip.4": "Alt + Scroll: Nudge selection or preview along view direction",
@@ -9,6 +9,7 @@
   "key.keepyourbuilding.open_menu": "Open KeepYourBuilding Menu",
   "key.keepyourbuilding.rotate_preview": "Rotate Preview (90°)",
   "key.keepyourbuilding.mirror_preview": "Cycle Preview Mirror",
+  "key.keepyourbuilding.clear_selection": "Clear Selection / Preview",
 
   "gui.keepyourbuilding.title": "KeepYourBuilding - Cross-World Archiver",
   "gui.keepyourbuilding.tab.save": "Save Selection",
@@ -20,6 +21,7 @@
   "gui.keepyourbuilding.selection_none": "Hold the Building Anchor Wand and left/right-click blocks to select your building.",
   "gui.keepyourbuilding.selection_oversize": "Selection exceeds server size limit!",
   "gui.keepyourbuilding.selection_overlap": "Selection overlaps locked region '%s'!",
+  "gui.keepyourbuilding.selection_overlap_undo": "Selection overlaps 7-day Undo box for '%s' (finalize to unlock early)!",
   "gui.keepyourbuilding.selection_overlap_detail": "Conflicting bounds: %s",
   "gui.keepyourbuilding.non_vanilla_warning": "存在非原版方块，迁移后可能无法放置！ (Non-vanilla blocks detected!)",
   "gui.keepyourbuilding.non_vanilla_detail": "%s non-vanilla blocks found, e.g.: %s",
@@ -36,6 +38,7 @@
   "gui.keepyourbuilding.btn.revoke": "Revoke Key",
   "gui.keepyourbuilding.btn.revoke_unpack": "Revoke & Unpack",
   "gui.keepyourbuilding.btn.undo": "Undo Placement",
+  "gui.keepyourbuilding.btn.finalize": "Finalize & Unlock",
   "gui.keepyourbuilding.btn.move_here": "Move Here",
   "gui.keepyourbuilding.btn.rotate": "Rotate: %s°",
   "gui.keepyourbuilding.btn.mirror": "Mirror: %s",
@@ -87,12 +90,19 @@
   "gui.keepyourbuilding.confirm_revoke.line2_no_unpack": "Revoking here only invalidates the key and unlocks the region (no in-place world restoration).",
   "gui.keepyourbuilding.confirm_revoke.line3": "Warning: the old credential becomes permanently invalid. original.kyb stays preserved read-only on the server.",
 
+  "gui.keepyourbuilding.confirm_finalize.title": "Finalize Placement & Unlock Region",
+  "gui.keepyourbuilding.confirm_finalize.line1": "Building: %s",
+  "gui.keepyourbuilding.confirm_finalize.line2": "This immediately closes the 7-day Undo window and deletes its undo snapshot. You will no longer be able to undo this placement.",
+  "gui.keepyourbuilding.confirm_finalize.line3": "The amber Undo protection box will unlock immediately so this area can be selected and saved again.",
+
   "hud.keepyourbuilding.selection": "Selection: %s x %s x %s (%s blocks)",
   "hud.keepyourbuilding.preview": "Preview: %s | Origin %s | Rot %s° | Mirror %s",
   "hud.keepyourbuilding.preview_hint": "Right-click block to move · Alt+Scroll to nudge · Press K to place",
 
   "msg.keepyourbuilding.pos1_set": "Selection Pos 1 set to: %s",
   "msg.keepyourbuilding.pos2_set": "Selection Pos 2 set to: %s",
+  "msg.keepyourbuilding.selection_cleared": "Selection cleared",
+  "msg.keepyourbuilding.preview_cleared": "Preview cleared",
   "msg.keepyourbuilding.anchor_set": "Preview origin moved to: %s",
   "msg.keepyourbuilding.save_disabled": "Saving is currently disabled on this server (allowSaving=false).",
   "msg.keepyourbuilding.place_disabled": "Placing is currently disabled on this server (allowPlacing=false).",
@@ -122,5 +132,7 @@
   "msg.keepyourbuilding.revoke_started": "Revoking '%s' and restoring the building in-place...",
   "msg.keepyourbuilding.revoke_complete": "Revoked '%s': old key invalidated and region unlocked.",
   "msg.keepyourbuilding.revoke_unpack_complete": "Revoked and unpacked '%s' in-place: old key invalidated and region unlocked.",
+  "msg.keepyourbuilding.finalize_unavailable": "Cannot finalize (only placed buildings with an open Undo window can be finalized).",
+  "msg.keepyourbuilding.finalize_complete": "Finalized '%s': Undo window closed and region unlocked!",
   "msg.keepyourbuilding.internal_error": "Server error: %s"
 }

@@ -564,6 +564,65 @@ public final class KybServerManager {
                 false, true, player.getUUID(), player.getGameProfile().name());
     }
 
+    public void handleFinalizeRequest(ServerPlayer player, KybPayloads.C2SFinalizePlacementPayload payload) {
+        finalizeInternal(repository, this.worldId, payload.schematicId(), payload.token(), payload.signature(),
+                false, player.getUUID(), player.getGameProfile().name());
+    }
+
+    public boolean adminForceFinalize(String schematicId, ServerPlayer requesterOrNull, String actorName) {
+        return finalizeInternal(repository, this.worldId, schematicId, "", "",
+                true, requesterOrNull == null ? null : requesterOrNull.getUUID(), actorName);
+    }
+
+    public boolean startFinalizeWithRepo(
+            SchematicRepository targetRepo,
+            String targetWorldId,
+            String schematicId,
+            String token,
+            String signature,
+            String actorName
+    ) {
+        return finalizeInternal(targetRepo, targetWorldId, schematicId, token, signature, false, null, actorName);
+    }
+
+    private boolean finalizeInternal(
+            SchematicRepository targetRepo,
+            String targetWorldId,
+            String schematicId,
+            String token,
+            String signature,
+            boolean adminBypass,
+            UUID notifyPlayerUuid,
+            String actorName
+    ) {
+        ServerPlayer player = notifyPlayerUuid == null ? null : server.getPlayerList().getPlayer(notifyPlayerUuid);
+        if (activeJobs.containsKey(schematicId)) {
+            if (player != null) sendResult(player, false, "msg.keepyourbuilding.busy", "", "", false);
+            return false;
+        }
+        try {
+            Optional<SchematicMetadata> finalizedOpt = targetRepo.finalizePlacement(
+                    schematicId, token, signature, config.requireServerSignature, adminBypass, actorName);
+            if (finalizedOpt.isEmpty()) {
+                if (player != null) sendResult(player, false, "msg.keepyourbuilding.finalize_unavailable", "", "", false);
+                return false;
+            }
+            SchematicMetadata m = finalizedOpt.get();
+            String effWorldId = (targetWorldId == null || targetWorldId.isBlank()) ? this.worldId : targetWorldId;
+            if (this.worldId.equals(effWorldId) && m.lastPlacedDimension != null) {
+                broadcastLockedRegionsInDimension(m.lastPlacedDimension);
+            }
+            if (player != null) {
+                sendResult(player, true, "msg.keepyourbuilding.finalize_complete", m.name, "", false);
+            }
+            return true;
+        } catch (Exception e) {
+            KybCommon.LOGGER.error("Failed to finalize placement for {}", schematicId, e);
+            if (player != null) sendResult(player, false, "msg.keepyourbuilding.internal_error", e.getMessage(), "", false);
+            return false;
+        }
+    }
+
     public boolean adminForceUndo(String schematicId, ServerPlayer requesterOrNull, String actorName) {
         return startUndoInternal(repository, schematicId, "", "", true,
                 requesterOrNull == null ? null : requesterOrNull.getUUID(), actorName);
@@ -939,9 +998,15 @@ public final class KybServerManager {
             }
 
             try {
-                targetRepo.completePlacement(schematicId, undoSnapshot, playerUuid.toString(), playerName, targetWorldId);
+                SchematicMetadata placedMeta = targetRepo.completePlacement(schematicId, undoSnapshot, playerUuid.toString(), playerName, targetWorldId);
+                String placedDim = level.dimension().identifier().toString();
                 if (worldId.equals(targetWorldId)) {
-                    broadcastLockedRegionsInDimension(level.dimension().identifier().toString());
+                    broadcastLockedRegionsInDimension(placedDim);
+                }
+                if (worldId.equals(placedMeta.sourceWorldId)
+                        && placedMeta.sourceDimension != null
+                        && !placedMeta.sourceDimension.equals(placedDim)) {
+                    broadcastLockedRegionsInDimension(placedMeta.sourceDimension);
                 }
             } catch (IOException e) {
                 KybCommon.LOGGER.error("Failed to persist placement completion for {}", schematicId, e);

@@ -57,6 +57,9 @@ public final class KybCommands {
                         .then(Commands.literal("undo")
                                 .then(Commands.argument("id", StringArgumentType.word())
                                         .executes(ctx -> forceUndo(ctx.getSource(), StringArgumentType.getString(ctx, "id")))))
+                        .then(Commands.literal("finalize")
+                                .then(Commands.argument("id", StringArgumentType.word())
+                                        .executes(ctx -> forceFinalize(ctx.getSource(), StringArgumentType.getString(ctx, "id")))))
                         .then(Commands.literal("unlock")
                                 .then(Commands.argument("id", StringArgumentType.word())
                                         .executes(ctx -> unlockRegion(ctx.getSource(), StringArgumentType.getString(ctx, "id")))))
@@ -238,6 +241,25 @@ public final class KybCommands {
             return 1;
         } else {
             source.sendFailure(Component.literal("Cannot undo schematic (not in USED state or snapshot missing)."));
+            return 0;
+        }
+    }
+
+    private static int forceFinalize(CommandSourceStack source, String idPrefix) {
+        KybServerManager mgr = KybServerManager.get();
+        if (mgr == null) return 0;
+        Optional<String> fullId = mgr.repository().resolvePrefixId(idPrefix);
+        if (fullId.isEmpty()) {
+            source.sendFailure(Component.literal("Schematic ID not found or ambiguous: " + idPrefix));
+            return 0;
+        }
+        boolean ok = mgr.adminForceFinalize(fullId.get(), source.getPlayer(), source.getTextName());
+        if (ok) {
+            source.sendSuccess(() -> Component.literal("Finalized placement and unlocked Undo region for " + fullId.get())
+                    .withStyle(ChatFormatting.GREEN), true);
+            return 1;
+        } else {
+            source.sendFailure(Component.literal("Cannot finalize schematic (not in USED state, busy, or no active Undo window)."));
             return 0;
         }
     }

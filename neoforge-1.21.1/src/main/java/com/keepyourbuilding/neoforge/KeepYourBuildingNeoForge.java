@@ -101,6 +101,12 @@ public final class KeepYourBuildingNeoForge {
                         KybServerManager.get().handleRevokeRequest(sp, payload);
                     }
                 }));
+        registrar.playToServer(KybPayloads.C2SFinalizePlacementPayload.TYPE, KybPayloads.C2SFinalizePlacementPayload.STREAM_CODEC,
+                (payload, ctx) -> ctx.enqueueWork(() -> {
+                    if (ctx.player() instanceof ServerPlayer sp && KybServerManager.get() != null) {
+                        KybServerManager.get().handleFinalizeRequest(sp, payload);
+                    }
+                }));
 
         // S2C (dispatched via pure common KybClientBridge so server bytecode never references client classes)
         registrar.playToClient(KybPayloads.S2CCredentialIssuedPayload.TYPE, KybPayloads.S2CCredentialIssuedPayload.STREAM_CODEC,

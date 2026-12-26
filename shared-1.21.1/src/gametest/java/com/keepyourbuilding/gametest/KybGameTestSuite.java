@@ -566,6 +566,8 @@ public final class KybGameTestSuite {
         AtomicBoolean finished = new AtomicBoolean(false);
         AtomicBoolean tempPlacedOk = new AtomicBoolean(false);
         String[] tempIdHolder = new String[1];
+        String[] schId2Holder = new String[1];
+        ClientCredential[] cred2Holder = new ClientCredential[1];
         Path finalTempRoot = tempRoot;
         SchematicRepository finalRepo = repo;
         ClientCredential finalCred = cred;
@@ -662,13 +664,74 @@ public final class KybGameTestSuite {
                     assertEq(helper, 1, origData.entities().size(), "original.kyb entity must stay preserved on disk");
 
                     // Re-saving at srcOrigin in worldA must now succeed because region is unlocked!
+                    // Save with FULL_CLEAR so we can test re-placing right back at srcOrigin -> auto source unlock -> finalize unlock!
                     KybServerManager.ProgrammaticSaveResult reSave = mgr.startSaveWithRepo(
                             finalRepo, worldA, "ResaveAfterRevoke", level,
                             srcOrigin, srcOrigin.offset(4, 3, 4),
                             TEST_PLAYER_UUID.toString(), TEST_PLAYER_NAME,
+                            PackOnSaveMode.FULL_CLEAR, true
+                    );
+                    assertTrue(helper, reSave.success() && reSave.saveResult() != null,
+                            "Re-save at unlocked region after revoke must succeed: " + reSave.errorReason());
+                    ClientCredential cred2 = CredentialCrypto.decodeEnvelope(reSave.saveResult().encodedEnvelope());
+                    schId2Holder[0] = cred2.schematicId;
+                    cred2Holder[0] = cred2;
+                    stage.set(3);
+                } else if (s == 3) {
+                    String schId2 = schId2Holder[0];
+                    if (mgr.isJobActive(schId2)) return;
+
+                    ClientCredential cred2 = cred2Holder[0];
+                    boolean rePlacedInPlace = mgr.startPlacementWithRepo(
+                            finalRepo, worldA, schId2, cred2.token, cred2.signature,
+                            level, srcOrigin, RotationStep.NONE, MirrorMode.NONE, false,
+                            TEST_PLAYER_UUID, TEST_PLAYER_NAME
+                    );
+                    assertTrue(helper, rePlacedInPlace, "Re-placing FULL_CLEAR schematic back at srcOrigin must start");
+                    stage.set(4);
+                } else if (s == 4) {
+                    String schId2 = schId2Holder[0];
+                    if (mgr.isJobActive(schId2)) return;
+
+                    ClientCredential cred2 = cred2Holder[0];
+                    SchematicMetadata meta2 = finalRepo.getMetadata(schId2).orElseThrow();
+                    assertTrue(helper, !meta2.sourceRegionLocked, "FULL_CLEAR sourceRegionLocked must auto-unlock on placement");
+                    assertTrue(helper, !meta2.packedCleared, "FULL_CLEAR packedCleared must clear on placement");
+
+                    // Saving at srcOrigin is now blocked ONLY by ACTIVE_UNDO (not SAVED_SOURCE!)
+                    KybServerManager.ProgrammaticSaveResult undoOnlyLock = mgr.startSaveWithRepo(
+                            finalRepo, worldA, "CheckActiveUndoOnly", level,
+                            srcOrigin, srcOrigin.offset(4, 3, 4),
+                            TEST_PLAYER_UUID.toString(), TEST_PLAYER_NAME,
                             PackOnSaveMode.NONE, true
                     );
-                    assertTrue(helper, reSave.success(), "Re-save at unlocked region after revoke must succeed: " + reSave.errorReason());
+                    assertTrue(helper, !undoOnlyLock.success(), "Active 7-day Undo box must block overlapping save before finalize");
+                    assertTrue(helper, undoOnlyLock.conflict() != null && undoOnlyLock.conflict().kind() == LockedRegion.Kind.ACTIVE_UNDO,
+                            "Conflict after FULL_CLEAR placement must be ACTIVE_UNDO, not SAVED_SOURCE");
+
+                    // NONE-mode tempSave at tempSrc must STILL keep its SAVED_SOURCE lock even after placement (anti-dupe!)
+                    SchematicMetadata tempMeta = finalRepo.getMetadata(tempIdHolder[0]).orElseThrow();
+                    assertTrue(helper, tempMeta.sourceRegionLocked, "NONE-mode source region must remain locked after placement");
+
+                    // Finalizing placement closes the 7-day Undo window early and unlocks srcOrigin immediately!
+                    boolean finalized = mgr.startFinalizeWithRepo(
+                            finalRepo, worldA, schId2, cred2.token, cred2.signature, TEST_PLAYER_NAME);
+                    assertTrue(helper, finalized, "startFinalizeWithRepo must succeed");
+                    SchematicMetadata afterFin = finalRepo.getMetadata(schId2).orElseThrow();
+                    assertEq(helper, SchematicState.USED, afterFin.state, "State must remain USED after finalize");
+                    assertEq(helper, 0L, afterFin.undoDeadline, "undoDeadline must be 0 after finalize");
+                    assertTrue(helper, !finalRepo.hasUndoSnapshot(schId2), "Undo snapshot must be deleted after finalize");
+                    assertTrue(helper, !mgr.startUndoWithRepo(finalRepo, schId2, cred2.token, cred2.signature, TEST_PLAYER_NAME),
+                            "Undo must be rejected after finalize");
+
+                    KybServerManager.ProgrammaticSaveResult saveAfterFinalize = mgr.startSaveWithRepo(
+                            finalRepo, worldA, "SaveAfterFinalize", level,
+                            srcOrigin, srcOrigin.offset(4, 3, 4),
+                            TEST_PLAYER_UUID.toString(), TEST_PLAYER_NAME,
+                            PackOnSaveMode.NONE, true
+                    );
+                    assertTrue(helper, saveAfterFinalize.success(),
+                            "Re-saving at srcOrigin after finalize must succeed: " + saveAfterFinalize.errorReason());
 
                     finished.set(true);
                     deleteQuietly(finalTempRoot);

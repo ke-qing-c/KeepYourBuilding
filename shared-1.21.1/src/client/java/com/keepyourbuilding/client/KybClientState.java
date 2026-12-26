@@ -322,10 +322,19 @@ public final class KybClientState {
     }
 
     public static void onWandLeftClickBlock(BlockPos pos) {
+        Player player = Minecraft.getInstance().player;
+        if (player != null && player.isShiftKeyDown()) {
+            clearSelection();
+            player.displayClientMessage(
+                    Component.translatable("msg.keepyourbuilding.selection_cleared")
+                            .withStyle(ChatFormatting.YELLOW),
+                    true
+            );
+            return;
+        }
         pos1 = pos.immutable();
         selectionScanDirty = true;
         refreshLockedRegionsIfDimensionChanged();
-        Player player = Minecraft.getInstance().player;
         if (player != null) {
             player.displayClientMessage(
                     Component.translatable("msg.keepyourbuilding.pos1_set", formatPos(pos1))
@@ -426,6 +435,29 @@ public final class KybClientState {
         cachedNonVanillaCount = 0;
         cachedNonVanillaSamples = List.of();
         selectionScanDirty = false;
+    }
+
+    public static void clearSelectionOrPreviewWithFeedback() {
+        Player player = Minecraft.getInstance().player;
+        if (pos1 != null || pos2 != null) {
+            clearSelection();
+            if (player != null) {
+                player.displayClientMessage(
+                        Component.translatable("msg.keepyourbuilding.selection_cleared")
+                                .withStyle(ChatFormatting.YELLOW),
+                        true
+                );
+            }
+        } else if (activePreview != null) {
+            clearPreview();
+            if (player != null) {
+                player.displayClientMessage(
+                        Component.translatable("msg.keepyourbuilding.preview_cleared")
+                                .withStyle(ChatFormatting.YELLOW),
+                        true
+                );
+            }
+        }
     }
 
     public static boolean hasCompleteSelection() {

@@ -27,6 +27,7 @@ public final class KeepYourBuildingFabricClient implements ClientModInitializer 
     private static KeyMapping openMenuKey;
     private static KeyMapping rotateKey;
     private static KeyMapping mirrorKey;
+    private static KeyMapping clearSelectionKey;
 
     @Override
     public void onInitializeClient() {
@@ -39,6 +40,8 @@ public final class KeepYourBuildingFabricClient implements ClientModInitializer 
                 "key.keepyourbuilding.rotate_preview", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_RIGHT_BRACKET, KEY_CATEGORY));
         mirrorKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
                 "key.keepyourbuilding.mirror_preview", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_LEFT_BRACKET, KEY_CATEGORY));
+        clearSelectionKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+                "key.keepyourbuilding.clear_selection", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_DELETE, KEY_CATEGORY));
 
         ClientPlayNetworking.registerGlobalReceiver(KybPayloads.S2CCredentialIssuedPayload.TYPE,
                 (payload, ctx) -> KybClientNetwork.handleCredentialIssued(payload));
@@ -61,6 +64,9 @@ public final class KeepYourBuildingFabricClient implements ClientModInitializer 
             }
             while (mirrorKey.consumeClick()) {
                 KybClientState.mirrorActivePreview();
+            }
+            while (clearSelectionKey.consumeClick()) {
+                KybClientState.clearSelectionOrPreviewWithFeedback();
             }
         });
 

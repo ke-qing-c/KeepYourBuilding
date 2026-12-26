@@ -22,7 +22,7 @@ public final class KybFabric1211GameTests implements FabricGameTest {
         KybGameTestSuite.runExportMigrationArchive(helper, "fabric-1.21.1");
     }
 
-    @GameTest(template = KybGameTestSuite.ARENA_STRUCTURE, timeoutTicks = 200)
+    @GameTest(template = KybGameTestSuite.ARENA_STRUCTURE, timeoutTicks = 260)
     public void packOnSaveOverlapAndRevokeUnpack(GameTestHelper helper) {
         KybGameTestSuite.runPackOnSaveOverlapAndRevokeUnpack(helper, "fabric-1.21.1");
     }

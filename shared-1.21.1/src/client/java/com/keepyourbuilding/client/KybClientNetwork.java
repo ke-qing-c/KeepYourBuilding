@@ -68,6 +68,12 @@ public final class KybClientNetwork {
         ));
     }
 
+    public static void requestFinalize(ClientCredential cred) {
+        KybCommon.client().sendToServer(new KybPayloads.C2SFinalizePlacementPayload(
+                cred.schematicId, cred.token, cred.signature
+        ));
+    }
+
     // ==================== S2C HANDLERS ====================
 
     public static void handleCredentialIssued(KybPayloads.S2CCredentialIssuedPayload payload) {
@@ -148,13 +154,17 @@ public final class KybClientNetwork {
             }
             if (payload.success()) {
                 String k = payload.messageKey();
-                if ("msg.keepyourbuilding.place_complete".equals(k)
-                        || "msg.keepyourbuilding.revoke_complete".equals(k)
-                        || "msg.keepyourbuilding.revoke_unpack_complete".equals(k)
-                        || "msg.keepyourbuilding.save_success".equals(k)) {
+                if ("msg.keepyourbuilding.save_success".equals(k)) {
+                    KybClientState.clearSelection();
                     KybClientState.clearPreview();
                     requestRefreshAllCredentials();
-                } else if ("msg.keepyourbuilding.undo_complete".equals(k)) {
+                } else if ("msg.keepyourbuilding.place_complete".equals(k)
+                        || "msg.keepyourbuilding.revoke_complete".equals(k)
+                        || "msg.keepyourbuilding.revoke_unpack_complete".equals(k)) {
+                    KybClientState.clearPreview();
+                    requestRefreshAllCredentials();
+                } else if ("msg.keepyourbuilding.undo_complete".equals(k)
+                        || "msg.keepyourbuilding.finalize_complete".equals(k)) {
                     requestRefreshAllCredentials();
                 }
             }

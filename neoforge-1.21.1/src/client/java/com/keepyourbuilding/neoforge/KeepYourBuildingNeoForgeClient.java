@@ -30,6 +30,7 @@ public final class KeepYourBuildingNeoForgeClient {
     private static KeyMapping openMenuKey;
     private static KeyMapping rotateKey;
     private static KeyMapping mirrorKey;
+    private static KeyMapping clearSelectionKey;
 
     public KeepYourBuildingNeoForgeClient(IEventBus modEventBus) {
         KybCommon.registerClientBridge(new NeoForgeClientBridge());
@@ -56,9 +57,13 @@ public final class KeepYourBuildingNeoForgeClient {
         mirrorKey = new KeyMapping(
                 "key.keepyourbuilding.mirror_preview", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_LEFT_BRACKET,
                 "key.categories.keepyourbuilding");
+        clearSelectionKey = new KeyMapping(
+                "key.keepyourbuilding.clear_selection", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_DELETE,
+                "key.categories.keepyourbuilding");
         event.register(openMenuKey);
         event.register(rotateKey);
         event.register(mirrorKey);
+        event.register(clearSelectionKey);
     }
 
     private static void onClientTick(ClientTickEvent.Post event) {
@@ -72,6 +77,9 @@ public final class KeepYourBuildingNeoForgeClient {
         }
         while (mirrorKey != null && mirrorKey.consumeClick()) {
             KybClientState.mirrorActivePreview();
+        }
+        while (clearSelectionKey != null && clearSelectionKey.consumeClick()) {
+            KybClientState.clearSelectionOrPreviewWithFeedback();
         }
     }
 

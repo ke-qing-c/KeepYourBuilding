@@ -31,7 +31,7 @@ public final class KybFabric2612GameTests {
         KybGameTestSuite.runVerifyMigratedArchive(helper, "neoforge-26.1.2", "fabric-26.1.2");
     }
 
-    @GameTest(structure = KybGameTestSuite.ARENA_STRUCTURE, maxTicks = 200)
+    @GameTest(structure = KybGameTestSuite.ARENA_STRUCTURE, maxTicks = 260)
     public void packOnSaveOverlapAndRevokeUnpack(GameTestHelper helper) {
         KybGameTestSuite.runPackOnSaveOverlapAndRevokeUnpack(helper, "fabric-26.1.2");
     }

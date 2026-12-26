@@ -359,13 +359,54 @@ class CoreModuleTest {
                 "u1", "Alice",
                 List.of(BlockStateEntry.air()), new int[5 * 4 * 5], new byte[13], List.of(), List.of()
         );
-        repo.completePlacement(season2.metadata().id, snap, "u1", "Alice", "world1");
+        SchematicMetadata placedSeason2 = repo.completePlacement(season2.metadata().id, snap, "u1", "Alice", "world1");
+        // FULL_CLEAR source region in world2 must auto-unlock immediately after placement!
+        assertFalse(placedSeason2.sourceRegionLocked);
+        assertFalse(placedSeason2.packedCleared);
+        repo.saveNewSchematicInRegion(
+                "ReuseS2Source", "u2", "Bob", data,
+                "world2", "minecraft:overworld", 0, 64, 0, 4, 67, 4,
+                true, PackOnSaveMode.NONE
+        );
+
         RegionOverlapException undoEx = assertThrows(RegionOverlapException.class, () -> repo.saveNewSchematicInRegion(
                 "OverlapUndo", "u2", "Bob", data,
                 "world1", "minecraft:overworld", 22, 65, 22, 26, 68, 26,
                 true, PackOnSaveMode.FULL_CLEAR
         ));
         assertEquals(LockedRegion.Kind.ACTIVE_UNDO, undoEx.conflict().kind());
+
+        // Finalizing placement closes the 7-day Undo window early and unlocks ACTIVE_UNDO immediately!
+        SchematicMetadata finalized = repo.finalizePlacement(
+                season2.metadata().id, season2.credential().token, season2.credential().signature,
+                true, false, "Alice"
+        ).orElseThrow();
+        assertEquals(SchematicState.USED, finalized.state);
+        assertEquals(0L, finalized.undoDeadline);
+        assertFalse(repo.hasUndoSnapshot(season2.metadata().id));
+        assertTrue(repo.beginUndo(
+                season2.metadata().id, season2.credential().token, season2.credential().signature, true, false
+        ).isEmpty());
+        repo.saveNewSchematicInRegion(
+                "AfterFinalize", "u2", "Bob", data,
+                "world1", "minecraft:overworld", 20, 64, 20, 24, 67, 24,
+                true, PackOnSaveMode.NONE
+        );
+
+        // NONE mode schematic must KEEP its sourceRegionLocked even after placement (anti-dupe)!
+        SchematicRepository.SaveResult noneSch = repo.saveNewSchematicInRegion(
+                "NoneMode", "u2", "Bob", data,
+                "world3", "minecraft:overworld", 0, 64, 0, 4, 67, 4,
+                true, PackOnSaveMode.NONE
+        );
+        assertTrue(repo.beginPlacement(noneSch.metadata().id, noneSch.credential().token, noneSch.credential().signature, true));
+        SchematicMetadata placedNone = repo.completePlacement(noneSch.metadata().id, null, "u2", "Bob", "world3");
+        assertTrue(placedNone.sourceRegionLocked);
+        assertThrows(RegionOverlapException.class, () -> repo.saveNewSchematicInRegion(
+                "NoneModeOverlap", "u2", "Bob", data,
+                "world3", "minecraft:overworld", 0, 64, 0, 4, 67, 4,
+                true, PackOnSaveMode.NONE
+        ));
 
         // Revoke HouseA -> invalidates key, unlocks region, preserves original.kyb, frees creator quota
         assertEquals(3, repo.countByCreator("u1"));

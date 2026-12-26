@@ -192,6 +192,24 @@ public final class KybPayloads {
         }
     }
 
+    public record C2SFinalizePlacementPayload(String schematicId, String token, String signature) implements CustomPacketPayload {
+        public static final Type<C2SFinalizePlacementPayload> TYPE = new Type<>(KybCommon.id("c2s_finalize_placement"));
+        public static final StreamCodec<RegistryFriendlyByteBuf, C2SFinalizePlacementPayload> STREAM_CODEC =
+                StreamCodec.of(
+                        (buf, msg) -> {
+                            buf.writeUtf(msg.schematicId, 64);
+                            buf.writeUtf(msg.token, 256);
+                            buf.writeUtf(msg.signature, 256);
+                        },
+                        buf -> new C2SFinalizePlacementPayload(buf.readUtf(64), buf.readUtf(256), buf.readUtf(256))
+                );
+
+        @Override
+        public Type<? extends CustomPacketPayload> type() {
+            return TYPE;
+        }
+    }
+
     public record S2CCredentialIssuedPayload(
             String schematicId,
             String name,

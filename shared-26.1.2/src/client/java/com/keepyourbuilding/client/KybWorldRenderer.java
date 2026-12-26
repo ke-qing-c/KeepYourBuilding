@@ -160,6 +160,11 @@ public final class KybWorldRenderer {
                         minX - 0.015, minY - 0.015, minZ - 0.015,
                         maxX + 0.015, maxY + 0.015, maxZ + 0.015,
                         1.0f, 0.05f, 0.05f, 1.0f);
+            } else if (r.activeUndo()) {
+                drawLineBox(poseStack, lines,
+                        minX - 0.004, minY - 0.004, minZ - 0.004,
+                        maxX + 0.004, maxY + 0.004, maxZ + 0.004,
+                        1.0f, 0.65f, 0.12f, 0.78f);
             } else {
                 drawLineBox(poseStack, lines,
                         minX - 0.004, minY - 0.004, minZ - 0.004,
@@ -337,7 +342,9 @@ public final class KybWorldRenderer {
             Component line2 = !within
                     ? Component.translatable("gui.keepyourbuilding.selection_oversize").withStyle(ChatFormatting.RED)
                     : (overlap != null
-                    ? Component.translatable("gui.keepyourbuilding.selection_overlap", overlap.name()).withStyle(ChatFormatting.RED)
+                    ? Component.translatable(overlap.activeUndo()
+                            ? "gui.keepyourbuilding.selection_overlap_undo"
+                            : "gui.keepyourbuilding.selection_overlap", overlap.name()).withStyle(ChatFormatting.RED)
                     : (hasNonVanilla ? Component.translatable("gui.keepyourbuilding.non_vanilla_warning").withStyle(ChatFormatting.RED) : null));
             int w = mc.font.width(line1) + 12;
             int h = 15;

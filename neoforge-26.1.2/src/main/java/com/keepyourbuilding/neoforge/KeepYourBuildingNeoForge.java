@@ -101,6 +101,12 @@ public final class KeepYourBuildingNeoForge {
                         KybServerManager.get().handleRevokeRequest(sp, payload);
                     }
                 }));
+        registrar.playToServer(KybPayloads.C2SFinalizePlacementPayload.TYPE, KybPayloads.C2SFinalizePlacementPayload.STREAM_CODEC,
+                (payload, ctx) -> ctx.enqueueWork(() -> {
+                    if (ctx.player() instanceof ServerPlayer sp && KybServerManager.get() != null) {
+                        KybServerManager.get().handleFinalizeRequest(sp, payload);
+                    }
+                }));
 
         // Register S2C payload codecs only; client handlers are bound in @Mod(dist = Dist.CLIENT) via RegisterClientPayloadHandlersEvent
         registrar.playToClient(KybPayloads.S2CCredentialIssuedPayload.TYPE, KybPayloads.S2CCredentialIssuedPayload.STREAM_CODEC);

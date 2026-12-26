@@ -472,46 +472,55 @@ public final class SchematicRepository {
         if (dir == null) {
             throw new IOException("Schematic not found: " + schematicId);
         }
-        synchronized (lockFor(schematicId)) {
-            SchematicMetadata meta = metadataCache.get(schematicId);
-            if (meta == null) {
-                throw new IOException("Schematic metadata missing: " + schematicId);
-            }
-            if (undoSnapshot != null && undoSnapshot.undoDeadlineMillis() > undoSnapshot.placedAtMillis()) {
-                writeBytesAtomic(undoFileFor(schematicId), UndoSnapshotCodec.encode(undoSnapshot));
-                undoPresentSet.add(schematicId);
-                meta.undoDeadline = undoSnapshot.undoDeadlineMillis();
-            } else {
-                Files.deleteIfExists(undoFileFor(schematicId));
-                undoPresentSet.remove(schematicId);
-                meta.undoDeadline = 0;
-            }
+        synchronized (regionLock) {
+            synchronized (lockFor(schematicId)) {
+                SchematicMetadata meta = metadataCache.get(schematicId);
+                if (meta == null) {
+                    throw new IOException("Schematic metadata missing: " + schematicId);
+                }
+                if (undoSnapshot != null && undoSnapshot.undoDeadlineMillis() > undoSnapshot.placedAtMillis()) {
+                    writeBytesAtomic(undoFileFor(schematicId), UndoSnapshotCodec.encode(undoSnapshot));
+                    undoPresentSet.add(schematicId);
+                    meta.undoDeadline = undoSnapshot.undoDeadlineMillis();
+                } else {
+                    Files.deleteIfExists(undoFileFor(schematicId));
+                    undoPresentSet.remove(schematicId);
+                    meta.undoDeadline = 0;
+                }
 
-            meta.state = SchematicState.USED;
-            meta.useCount++;
-            meta.lastPlacedByUuid = actorUuid;
-            meta.lastPlacedByName = actorName;
-            meta.lastPlacedAt = undoSnapshot != null ? undoSnapshot.placedAtMillis() : System.currentTimeMillis();
-            if (undoSnapshot != null) {
-                meta.lastPlacedWorldId = placedWorldId;
-                meta.lastPlacedDimension = undoSnapshot.dimensionId();
-                meta.lastPlacedX = undoSnapshot.originX();
-                meta.lastPlacedY = undoSnapshot.originY();
-                meta.lastPlacedZ = undoSnapshot.originZ();
-                meta.lastPlacedSizeX = undoSnapshot.sizeX();
-                meta.lastPlacedSizeY = undoSnapshot.sizeY();
-                meta.lastPlacedSizeZ = undoSnapshot.sizeZ();
-                meta.lastRotation = undoSnapshot.rotation();
-                meta.lastMirror = undoSnapshot.mirror();
-                meta.lastIgnoreAir = undoSnapshot.ignoreAir();
+                meta.state = SchematicState.USED;
+                meta.useCount++;
+                meta.lastPlacedByUuid = actorUuid;
+                meta.lastPlacedByName = actorName;
+                meta.lastPlacedAt = undoSnapshot != null ? undoSnapshot.placedAtMillis() : System.currentTimeMillis();
+                if (undoSnapshot != null) {
+                    meta.lastPlacedWorldId = placedWorldId;
+                    meta.lastPlacedDimension = undoSnapshot.dimensionId();
+                    meta.lastPlacedX = undoSnapshot.originX();
+                    meta.lastPlacedY = undoSnapshot.originY();
+                    meta.lastPlacedZ = undoSnapshot.originZ();
+                    meta.lastPlacedSizeX = undoSnapshot.sizeX();
+                    meta.lastPlacedSizeY = undoSnapshot.sizeY();
+                    meta.lastPlacedSizeZ = undoSnapshot.sizeZ();
+                    meta.lastRotation = undoSnapshot.rotation();
+                    meta.lastMirror = undoSnapshot.mirror();
+                    meta.lastIgnoreAir = undoSnapshot.ignoreAir();
+                }
+                // Once a FULL_CLEAR schematic is placed, its source hole is already empty and can no longer be unpacked.
+                // Release sourceRegionLocked automatically so the emptied plot can be reused immediately.
+                if (meta.packModeUsed == PackOnSaveMode.FULL_CLEAR) {
+                    meta.sourceRegionLocked = false;
+                    meta.packedCleared = false;
+                }
+                writeMetadataAtomic(dir, meta);
+                appendAudit("PLACE", schematicId, actorName + "(" + actorUuid + ")",
+                        "dim=" + meta.lastPlacedDimension
+                                + " origin=" + meta.lastPlacedX + "," + meta.lastPlacedY + "," + meta.lastPlacedZ
+                                + " rot=" + meta.lastRotation + " mirror=" + meta.lastMirror
+                                + " ignoreAir=" + meta.lastIgnoreAir
+                                + " sourceUnlocked=" + (!meta.sourceRegionLocked));
+                return meta.copy();
             }
-            writeMetadataAtomic(dir, meta);
-            appendAudit("PLACE", schematicId, actorName + "(" + actorUuid + ")",
-                    "dim=" + meta.lastPlacedDimension
-                            + " origin=" + meta.lastPlacedX + "," + meta.lastPlacedY + "," + meta.lastPlacedZ
-                            + " rot=" + meta.lastRotation + " mirror=" + meta.lastMirror
-                            + " ignoreAir=" + meta.lastIgnoreAir);
-            return meta.copy();
         }
     }
 
@@ -682,6 +691,46 @@ public final class SchematicRepository {
                 writeMetadataAtomic(dir, meta);
                 appendAudit("REVOKE", schematicId, actorName, "unpackedToSource=" + unpackedToSource);
                 return meta.copy();
+            }
+        }
+    }
+
+    public Optional<SchematicMetadata> finalizePlacement(
+            String schematicId,
+            String rawToken,
+            String signature,
+            boolean requireServerSignature,
+            boolean adminBypass,
+            String actorName
+    ) throws IOException {
+        Path dir = idToDirIndex.get(schematicId);
+        if (dir == null) {
+            return Optional.empty();
+        }
+        synchronized (regionLock) {
+            synchronized (lockFor(schematicId)) {
+                SchematicMetadata meta = metadataCache.get(schematicId);
+                if (meta == null || meta.state != SchematicState.USED) {
+                    return Optional.empty();
+                }
+                if (!adminBypass) {
+                    if (!CredentialCrypto.verifyTokenHash(rawToken, meta.keyHash)) {
+                        return Optional.empty();
+                    }
+                    if (requireServerSignature
+                            && !CredentialCrypto.verifyServerSignature(serverHmacKey, schematicId, rawToken, signature)) {
+                        return Optional.empty();
+                    }
+                }
+                if (!undoPresentSet.contains(schematicId) && meta.undoDeadline <= 0L) {
+                    return Optional.empty();
+                }
+                Files.deleteIfExists(undoFileFor(schematicId));
+                undoPresentSet.remove(schematicId);
+                meta.undoDeadline = 0L;
+                writeMetadataAtomic(dir, meta);
+                appendAudit("FINALIZE", schematicId, actorName, "undoClosed=true");
+                return Optional.of(meta.copy());
             }
         }
     }
