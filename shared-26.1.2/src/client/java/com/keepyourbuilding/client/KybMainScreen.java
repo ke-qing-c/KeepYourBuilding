@@ -54,13 +54,17 @@ public class KybMainScreen extends Screen {
     @Override
     protected void init() {
         super.init();
-        this.panelW = Math.min(440, this.width - 24);
-        this.panelH = Math.min(285, this.height - 24);
+        this.panelW = Math.min(480, this.width - 24);
+        this.panelH = Math.min(290, this.height - 24);
         this.panelX = (this.width - this.panelW) / 2;
         this.panelY = (this.height - this.panelH) / 2;
 
         KybClientNetwork.requestRefreshAllCredentials();
         rebuildLayout();
+    }
+
+    private int credentialsListWidth() {
+        return Math.max(130, ((panelW - 26) * 42) / 100);
     }
 
     public void refreshAfterNetwork() {
@@ -179,7 +183,7 @@ public class KybMainScreen extends Screen {
 
         int listX = panelX + 10;
         int listY = panelY + 72;
-        int listW = (panelW - 26) / 2;
+        int listW = credentialsListWidth();
         int rowH = 22;
         int visibleRows = Math.max(3, (panelH - 96) / rowH);
 
@@ -195,7 +199,7 @@ public class KybMainScreen extends Screen {
             KybPayloads.SchematicStatusView st = KybClientState.statusFor(c.schematicId);
 
             String badge = statusShortTag(st);
-            String label = (isSel ? "> " : "") + truncate(c.name, 14) + " [" + badge + "]";
+            String label = (isSel ? "> " : "") + truncate(c.name, 12) + " [" + badge + "]";
             Button rowBtn = Button.builder(Component.literal(label), b -> {
                 selectedSchematicId = c.schematicId;
                 rebuildLayout();
@@ -235,7 +239,10 @@ public class KybMainScreen extends Screen {
         boolean compact = panelH < 265;
         int stepH = compact ? 18 : 20;
         int btnH = compact ? 16 : 18;
-        int ay = panelY + (compact ? 114 : 122);
+        int ay = panelY + (compact ? 116 : 124);
+        int bGap = 2;
+        int w1 = (rw - bGap * 2) / 3;
+        int w3 = rw - w1 * 2 - bGap * 2;
         addRenderableWidget(Button.builder(Component.translatable("gui.keepyourbuilding.btn.export"), b -> {
             if (minecraft != null) {
                 minecraft.keyboardHandler.setClipboard(selected.envelope());
@@ -246,7 +253,19 @@ public class KybMainScreen extends Screen {
                     );
                 }
             }
-        }).bounds(rx, ay, rw / 2 - 2, btnH).build());
+        }).bounds(rx, ay, w1, btnH).build());
+
+        addRenderableWidget(Button.builder(Component.translatable("gui.keepyourbuilding.btn.copy_id"), b -> {
+            if (minecraft != null) {
+                minecraft.keyboardHandler.setClipboard(selected.credential().schematicId);
+                if (minecraft.player != null) {
+                    minecraft.player.sendSystemMessage(
+                            Component.translatable("gui.keepyourbuilding.id.copied", selected.credential().schematicId)
+                                    .withStyle(ChatFormatting.AQUA)
+                    );
+                }
+            }
+        }).bounds(rx + w1 + bGap, ay, w1, btnH).build());
 
         addRenderableWidget(Button.builder(Component.translatable("gui.keepyourbuilding.btn.delete_local"), b -> {
             try {
@@ -260,7 +279,7 @@ public class KybMainScreen extends Screen {
                 rebuildLayout();
             } catch (IOException ignored) {
             }
-        }).bounds(rx + rw / 2 + 2, ay, rw / 2 - 2, btnH).build());
+        }).bounds(rx + (w1 + bGap) * 2, ay, w3, btnH).build());
 
         ay += stepH;
         KybClientState.ActivePreview preview = KybClientState.activePreview();
@@ -551,9 +570,12 @@ public class KybMainScreen extends Screen {
                 : KybClientState.credentialStore().findBySchematicId(selectedSchematicId).orElse(null);
         if (sel == null) return;
 
-        int listW = (panelW - 26) / 2;
+        int listW = credentialsListWidth();
         int rx = panelX + 10 + listW + 8;
-        int ry = panelY + 74;
+        int rw = panelW - 20 - listW - 8;
+        boolean compact = panelH < 265;
+        int btnTopY = panelY + (compact ? 116 : 124);
+        int ry = panelY + 72;
 
         ClientCredential c = sel.credential();
         KybPayloads.SchematicStatusView st = KybClientState.statusFor(c.schematicId);
@@ -563,23 +585,34 @@ public class KybMainScreen extends Screen {
         int sy = st != null && st.sizeY() > 0 ? st.sizeY() : c.sizeY;
         int sz = st != null && st.sizeZ() > 0 ? st.sizeZ() : c.sizeZ;
 
-        graphics.text(this.font, truncate(titleName, 24), rx, ry, 0xFFFFFFFF);
-        ry += 12;
-        graphics.text(this.font, sx + " x " + sy + " x " + sz + " | ID: " + truncate(c.schematicId, 8), rx, ry, 0xFF94A3B8);
-        ry += 12;
+        graphics.text(this.font, truncate(titleName, 18) + " (" + sx + "x" + sy + "x" + sz + ")", rx, ry, 0xFFFFFFFF);
+        ry += 11;
+        String idFull = c.schematicId == null ? "" : c.schematicId;
+        String idLine = "ID: " + idFull;
+        if (this.font.width(idLine) <= rw || idFull.length() <= 16) {
+            graphics.text(this.font, idLine, rx, ry, 0xFF94A3B8);
+            ry += 11;
+        } else {
+            graphics.text(this.font, "ID: " + idFull.substring(0, 16), rx, ry, 0xFF94A3B8);
+            ry += 9;
+            graphics.text(this.font, "    " + idFull.substring(16), rx, ry, 0xFF94A3B8);
+            ry += 10;
+        }
         graphics.text(this.font, statusFullComponent(st), rx, ry, statusColor(st));
-        ry += 12;
+        ry += 11;
 
-        boolean hasNonVanilla = (st != null ? st.hasNonVanillaBlocks() : c.hasNonVanillaBlocks);
-        if (hasNonVanilla) {
-            graphics.text(this.font, Component.translatable("gui.keepyourbuilding.non_vanilla_warning"), rx, ry, 0xFFFF3B30);
-        } else if (!KybClientState.serverAllowPlacing()) {
-            graphics.text(this.font, Component.translatable("gui.keepyourbuilding.placing_disabled"), rx, ry, 0xFFF59E0B);
-        } else if (KybClientState.activePreview() != null
-                && KybClientState.activePreview().schematicId.equals(c.schematicId)) {
-            graphics.text(this.font,
-                    "Origin: " + KybClientState.formatPos(KybClientState.activePreview().origin),
-                    rx, ry, 0xFF67E8F9);
+        if (ry + 9 <= btnTopY) {
+            boolean hasNonVanilla = (st != null ? st.hasNonVanillaBlocks() : c.hasNonVanillaBlocks);
+            if (hasNonVanilla) {
+                graphics.text(this.font, Component.translatable("gui.keepyourbuilding.non_vanilla_warning"), rx, ry, 0xFFFF3B30);
+            } else if (!KybClientState.serverAllowPlacing()) {
+                graphics.text(this.font, Component.translatable("gui.keepyourbuilding.placing_disabled"), rx, ry, 0xFFF59E0B);
+            } else if (KybClientState.activePreview() != null
+                    && KybClientState.activePreview().schematicId.equals(c.schematicId)) {
+                graphics.text(this.font,
+                        "Origin: " + KybClientState.formatPos(KybClientState.activePreview().origin),
+                        rx, ry, 0xFF67E8F9);
+            }
         }
     }
 

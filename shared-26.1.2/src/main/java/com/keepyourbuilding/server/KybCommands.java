@@ -8,11 +8,14 @@ import com.keepyourbuilding.network.KybPayloads;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.BoolArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.suggestion.SuggestionProvider;
 import net.minecraft.ChatFormatting;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.arguments.EntityArgument;
+import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.HoverEvent;
 import net.minecraft.server.level.ServerPlayer;
 
 import java.time.Instant;
@@ -25,6 +28,19 @@ import java.util.Optional;
 public final class KybCommands {
     private static final DateTimeFormatter TIME_FMT =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.systemDefault());
+
+    private static final SuggestionProvider<CommandSourceStack> SUGGEST_IDS = (ctx, builder) -> {
+        KybServerManager mgr = KybServerManager.get();
+        if (mgr != null) {
+            String rem = builder.getRemainingLowerCase();
+            for (SchematicMetadata m : mgr.repository().listAllMetadata()) {
+                if (m.id != null && m.id.toLowerCase(Locale.ROOT).startsWith(rem)) {
+                    builder.suggest(m.id);
+                }
+            }
+        }
+        return builder.buildFuture();
+    };
 
     private KybCommands() {
     }
@@ -39,9 +55,11 @@ public final class KybCommands {
                                         .executes(ctx -> listSchematics(ctx.getSource(), StringArgumentType.getString(ctx, "creator")))))
                         .then(Commands.literal("info")
                                 .then(Commands.argument("id", StringArgumentType.word())
+                                        .suggests(SUGGEST_IDS)
                                         .executes(ctx -> infoSchematic(ctx.getSource(), StringArgumentType.getString(ctx, "id")))))
                         .then(Commands.literal("reset")
                                 .then(Commands.argument("id", StringArgumentType.word())
+                                        .suggests(SUGGEST_IDS)
                                         .executes(ctx -> resetSchematic(ctx.getSource(), StringArgumentType.getString(ctx, "id"), false))
                                         .then(Commands.literal("active")
                                                 .executes(ctx -> resetSchematic(ctx.getSource(), StringArgumentType.getString(ctx, "id"), false)))
@@ -49,6 +67,7 @@ public final class KybCommands {
                                                 .executes(ctx -> resetSchematic(ctx.getSource(), StringArgumentType.getString(ctx, "id"), true)))))
                         .then(Commands.literal("reissue")
                                 .then(Commands.argument("id", StringArgumentType.word())
+                                        .suggests(SUGGEST_IDS)
                                         .then(Commands.argument("target", EntityArgument.player())
                                                 .executes(ctx -> reissueKey(
                                                         ctx.getSource(),
@@ -56,15 +75,19 @@ public final class KybCommands {
                                                         EntityArgument.getPlayer(ctx, "target"))))))
                         .then(Commands.literal("undo")
                                 .then(Commands.argument("id", StringArgumentType.word())
+                                        .suggests(SUGGEST_IDS)
                                         .executes(ctx -> forceUndo(ctx.getSource(), StringArgumentType.getString(ctx, "id")))))
                         .then(Commands.literal("finalize")
                                 .then(Commands.argument("id", StringArgumentType.word())
+                                        .suggests(SUGGEST_IDS)
                                         .executes(ctx -> forceFinalize(ctx.getSource(), StringArgumentType.getString(ctx, "id")))))
                         .then(Commands.literal("unlock")
                                 .then(Commands.argument("id", StringArgumentType.word())
+                                        .suggests(SUGGEST_IDS)
                                         .executes(ctx -> unlockRegion(ctx.getSource(), StringArgumentType.getString(ctx, "id")))))
                         .then(Commands.literal("revoke")
                                 .then(Commands.argument("id", StringArgumentType.word())
+                                        .suggests(SUGGEST_IDS)
                                         .executes(ctx -> forceRevoke(ctx.getSource(), StringArgumentType.getString(ctx, "id"), true))
                                         .then(Commands.literal("unpack")
                                                 .executes(ctx -> forceRevoke(ctx.getSource(), StringArgumentType.getString(ctx, "id"), true)))
@@ -107,7 +130,6 @@ public final class KybCommands {
             source.sendSuccess(() -> Component.literal("=== KeepYourBuilding Archives (" + filtered.size() + ") ===")
                     .withStyle(ChatFormatting.AQUA), false);
             for (SchematicMetadata m : filtered) {
-                String shortId = m.id.length() > 8 ? m.id.substring(0, 8) : m.id;
                 ChatFormatting stateColor = switch (m.state) {
                     case UNUSED -> ChatFormatting.GREEN;
                     case USED -> ChatFormatting.GOLD;
@@ -115,9 +137,13 @@ public final class KybCommands {
                     default -> ChatFormatting.YELLOW;
                 };
                 String line = String.format("[%s] %s | by %s | %dx%dx%d | %s%s",
-                        shortId, m.name, m.creatorName, m.sizeX, m.sizeY, m.sizeZ,
+                        m.id, m.name, m.creatorName, m.sizeX, m.sizeY, m.sizeZ,
                         m.state.name(), m.hasActiveRevision ? " (Rev)" : "");
-                source.sendSuccess(() -> Component.literal(line).withStyle(stateColor), false);
+                source.sendSuccess(() -> Component.literal(line).withStyle(style -> style
+                        .withColor(stateColor)
+                        .withClickEvent(new ClickEvent.CopyToClipboard(m.id))
+                        .withHoverEvent(new HoverEvent.ShowText(
+                                Component.literal("Click to copy full ID: " + m.id)))), false);
             }
             return filtered.size();
         } catch (Exception e) {
@@ -137,7 +163,10 @@ public final class KybCommands {
         try {
             SchematicMetadata m = mgr.repository().getMetadata(fullId.get()).orElseThrow();
             source.sendSuccess(() -> Component.literal("=== Schematic Info: " + m.name + " ===").withStyle(ChatFormatting.AQUA), false);
-            source.sendSuccess(() -> Component.literal("ID: " + m.id), false);
+            source.sendSuccess(() -> Component.literal("ID: " + m.id).withStyle(style -> style
+                    .withClickEvent(new ClickEvent.CopyToClipboard(m.id))
+                    .withHoverEvent(new HoverEvent.ShowText(
+                            Component.literal("Click to copy full ID: " + m.id)))), false);
             source.sendSuccess(() -> Component.literal("Creator: " + m.creatorName + " (" + m.creatorUuid + ")"), false);
             source.sendSuccess(() -> Component.literal("Saved: " + TIME_FMT.format(Instant.ofEpochMilli(m.createdAt)) + " | MC " + m.mcVersion + " (DV " + m.dataVersion + ")"), false);
             source.sendSuccess(() -> Component.literal("Size: " + m.sizeX + "x" + m.sizeY + "x" + m.sizeZ + " | Blocks: " + m.nonAirBlockCount + " | BE: " + m.blockEntityCount + " | Entities: " + m.entityCount), false);

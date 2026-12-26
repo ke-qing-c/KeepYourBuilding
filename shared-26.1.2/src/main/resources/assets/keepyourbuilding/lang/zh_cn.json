@@ -31,7 +31,8 @@
   "gui.keepyourbuilding.btn.clear_selection": "清除选区",
   "gui.keepyourbuilding.btn.refresh": "刷新状态",
   "gui.keepyourbuilding.btn.import": "导入密钥串",
-  "gui.keepyourbuilding.btn.export": "复制密钥串",
+  "gui.keepyourbuilding.btn.export": "复制密钥",
+  "gui.keepyourbuilding.btn.copy_id": "复制 ID",
   "gui.keepyourbuilding.btn.open_folder": "打开凭证目录",
   "gui.keepyourbuilding.btn.load_preview": "加载 3D 投影预览",
   "gui.keepyourbuilding.btn.clear_preview": "关闭投影预览",
@@ -47,7 +48,7 @@
   "gui.keepyourbuilding.btn.ignore_air_off": "忽略空气: 关",
   "gui.keepyourbuilding.btn.confirm": "确认执行",
   "gui.keepyourbuilding.btn.cancel": "取消",
-  "gui.keepyourbuilding.btn.delete_local": "移除本地凭证",
+  "gui.keepyourbuilding.btn.delete_local": "移除本地",
 
   "gui.keepyourbuilding.mirror.none": "无",
   "gui.keepyourbuilding.mirror.left_right": "左右(Z)",
@@ -74,6 +75,7 @@
   "gui.keepyourbuilding.import.success": "凭证导入成功：%s",
   "gui.keepyourbuilding.import.failed": "凭证导入失败：%s",
   "gui.keepyourbuilding.export.copied": "已复制「%s」的加密凭证密钥串到剪贴板！请妥善保管。",
+  "gui.keepyourbuilding.id.copied": "已复制完整建筑 ID：%s",
 
   "gui.keepyourbuilding.confirm_place.title": "确认放置建筑（仅可使用一次）",
   "gui.keepyourbuilding.confirm_place.line1": "建筑名称: %s（尺寸 %s）",

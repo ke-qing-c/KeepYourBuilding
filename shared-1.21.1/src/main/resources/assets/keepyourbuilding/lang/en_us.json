@@ -30,7 +30,8 @@
   "gui.keepyourbuilding.btn.clear_selection": "Clear Selection",
   "gui.keepyourbuilding.btn.refresh": "Refresh Status",
   "gui.keepyourbuilding.btn.import": "Import Key String",
-  "gui.keepyourbuilding.btn.export": "Copy Key String",
+  "gui.keepyourbuilding.btn.export": "Copy Key",
+  "gui.keepyourbuilding.btn.copy_id": "Copy ID",
   "gui.keepyourbuilding.btn.open_folder": "Open Key Folder",
   "gui.keepyourbuilding.btn.load_preview": "Load 3D Hologram",
   "gui.keepyourbuilding.btn.clear_preview": "Clear Preview",
@@ -46,7 +47,7 @@
   "gui.keepyourbuilding.btn.ignore_air_off": "Ignore Air: OFF",
   "gui.keepyourbuilding.btn.confirm": "Confirm",
   "gui.keepyourbuilding.btn.cancel": "Cancel",
-  "gui.keepyourbuilding.btn.delete_local": "Remove Local Key",
+  "gui.keepyourbuilding.btn.delete_local": "Remove",
 
   "gui.keepyourbuilding.mirror.none": "None",
   "gui.keepyourbuilding.mirror.left_right": "Left-Right(Z)",
@@ -73,6 +74,7 @@
   "gui.keepyourbuilding.import.success": "Imported credential: %s",
   "gui.keepyourbuilding.import.failed": "Import failed: %s",
   "gui.keepyourbuilding.export.copied": "Copied encrypted credential for '%s' to clipboard!",
+  "gui.keepyourbuilding.id.copied": "Copied full schematic ID: %s",
 
   "gui.keepyourbuilding.confirm_place.title": "Confirm Single-Use Placement",
   "gui.keepyourbuilding.confirm_place.line1": "Building: %s (Size %s)",
